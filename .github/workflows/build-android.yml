@@ -186,6 +186,15 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/')
         uses: softprops/action-gh-release@v2
         with:
+          name: 火蚁TV 20261209+1
+          body: |
+            火蚁TV 20261209+1（versionCode 75）
+
+            本版内容：海阔层按官方海阔 8.83 逆向对差修复八项——post() 官方双形兼容、executeWebRule 与阅读正文抽取、proxyM3u8、24 个 URL 旗标统一剥离、saveFile 按官方 AES 加密与规则目录隔离、loadJavaClass Java 桥、导入门 RuleChecker、col_type 补全与 danmu web:// 叠层。
+
+            签名：正式发布签名（与 20261130+9 同钥），可直接覆盖安装旧版，数据保留。
+
+            未验项：真机实播、dex 真调用、executeWebRule/阅读抽取真页面、导入弹窗与网页弹幕真机交互，装上遇到问题截图反馈。
           files: |
             dist/android/*.apk
             dist/android/SHA256SUMS.txt

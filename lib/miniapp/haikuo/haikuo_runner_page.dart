@@ -174,12 +174,20 @@ class HaikuoPlayerController {
 /// （海报墙就地变播放器），其余（列表页发起）推一个新播放页。
 enum HaikuoPlayRoute { deliver, inline, push }
 
+/// 详情判定不只靠 play 消息的 detail 标记：标记缺失/漏标时，
+/// 当前页形态（运行时 pageForm 上报的复判结果）或选集上下文
+/// （episodes/series，只有详情渲染才带）任一成立都算详情起源，
+/// 内嵌起播（详情内播定版）。
 HaikuoPlayRoute resolvePlayRoute({
   required bool fromDetail,
   required bool playerActive,
+  bool pageIsDetail = false,
+  bool hasEpisodeContext = false,
 }) {
   if (playerActive) return HaikuoPlayRoute.deliver;
-  if (fromDetail) return HaikuoPlayRoute.inline;
+  if (fromDetail || pageIsDetail || hasEpisodeContext) {
+    return HaikuoPlayRoute.inline;
+  }
   return HaikuoPlayRoute.push;
 }
 
@@ -407,6 +415,9 @@ class _HaikuoRunnerPageState extends State<HaikuoRunnerPage>
   // 详情页内嵌播放：非空时播放器顶在 WebView 上方，海报墙由 JS 藏起。
   _InlinePlay? _inline;
   bool _inlineFullscreen = false;
+  // 当前页形态是否为详情页（运行时 pageForm 上报的复判结果）：
+  // play 消息 detail 标记缺失时的内嵌兜底，不只靠标记。
+  bool _pageIsDetail = false;
   // 页面级沉浸（#fullTheme#/#gameTheme#，JS 经 setPageImmersive 消息
   // 告知）：与播放器 _inlineFullscreen 取“或”决定系统 UI 模式与
   // SafeArea，两者状态各自独立、互不干扰。
@@ -768,6 +779,10 @@ class _HaikuoRunnerPageState extends State<HaikuoRunnerPage>
         }
       case 'shellReload':
         _controller?.reload();
+      case 'pageForm':
+        // 运行时上报当前页形态（详情复判）：只记状态供 play
+        // 路由兜底，不触发重建。
+        _pageIsDetail = payload['detail'] == true;
       case 'play':
         final url = '${payload['url'] ?? ''}';
         if (url.isEmpty) return;
@@ -807,6 +822,8 @@ class _HaikuoRunnerPageState extends State<HaikuoRunnerPage>
         final route = resolvePlayRoute(
           fromDetail: payload['detail'] == true,
           playerActive: controller != null,
+          pageIsDetail: _pageIsDetail,
+          hasEpisodeContext: episodes.isNotEmpty || series.isNotEmpty,
         );
         if (route == HaikuoPlayRoute.deliver && controller != null) {
           // 播放器已在栈顶：这是切集解析的结果，递给播放器。

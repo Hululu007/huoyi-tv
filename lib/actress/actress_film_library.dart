@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
 import 'package:path/path.dart' as path;
 import 'package:sqflite/sqflite.dart';
 
@@ -23,7 +24,7 @@ import '../local_store.dart';
 import '../magnet_engine_fallback.dart';
 import '../magnet_engine_service.dart';
 import '../models.dart';
-import '../player_picker.dart';
+import '../detail_embedded_player.dart';
 
 /// 影视库分类（2026-11-20 用户令）：内部工作库（.sql 导入落成）
 /// 的影视库分类，另加爬虫写库、域名批量替换、失效
@@ -3231,6 +3232,8 @@ class FilmDetailPage extends StatefulWidget {
     required this.repository,
     required this.store,
     required this.service,
+    this.playerFactory,
+    this.videoBuilder,
   });
 
   final FilmLibraryEntry entry;
@@ -3238,6 +3241,10 @@ class FilmDetailPage extends StatefulWidget {
   final AppRepository repository;
   final LocalStore store;
   final FilmLibraryService service;
+  @visibleForTesting
+  final Player Function()? playerFactory;
+  @visibleForTesting
+  final Widget Function(Widget controls)? videoBuilder;
 
   @override
   State<FilmDetailPage> createState() => _FilmDetailPageState();
@@ -3245,6 +3252,27 @@ class FilmDetailPage extends StatefulWidget {
 
 class _FilmDetailPageState extends State<FilmDetailPage> {
   var _checking = false;
+
+  /// 内嵌播放会话（详情内播定版：本页点播不推播放器页，
+  /// 不论播放器偏好；xigua 只管非详情入口）。null = 没在播。
+  DramaDetail? _embeddedDetail;
+  GlobalKey? _embeddedKey;
+
+  void _playEmbedded(DramaDetail detail) {
+    if (!mounted || detail.episodes.isEmpty) return;
+    setState(() {
+      _embeddedDetail = detail;
+      _embeddedKey = GlobalKey();
+    });
+  }
+
+  void _closeEmbedded() {
+    if (_embeddedDetail == null) return;
+    setState(() {
+      _embeddedDetail = null;
+      _embeddedKey = null;
+    });
+  }
 
   FilmLibraryEntry get _entry => widget.entry;
 
@@ -3368,9 +3396,8 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
     switch (outcome.kind) {
       case MagnetPlayOutcomeKind.playable:
         setState(() => _magnetState = MagnetDriveState.readyInDrive);
-        await pushPlayer<void>(
-          context,
-          detail: DramaDetail(
+        _playEmbedded(
+          DramaDetail(
             Drama(
               id: 'pan115:magnet:${_entry.vodId}',
               source: 'pan115',
@@ -3386,9 +3413,6 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
               }, 1),
             ],
           ),
-          initialIndex: 0,
-          repository: widget.repository,
-          store: widget.store,
         );
       case MagnetPlayOutcomeKind.needsLogin:
         ScaffoldMessenger.of(context).showSnackBar(
@@ -3457,9 +3481,8 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
       if (!mounted) return;
       if (result.isP2p) {
         setState(() => _p2pStatusText = 'P2P 直连播放中');
-        await pushPlayer<void>(
-          context,
-          detail: DramaDetail(
+        _playEmbedded(
+          DramaDetail(
             Drama(
               id: 'p2p:magnet:${_entry.vodId}',
               source: 'p2p',
@@ -3475,9 +3498,6 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
               }, 1),
             ],
           ),
-          initialIndex: 0,
-          repository: widget.repository,
-          store: widget.store,
         );
       } else if (result.isDrive) {
         if (result.switchNote.isNotEmpty) {
@@ -3568,13 +3588,7 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
         }
       }
       if (!mounted) return;
-      await pushPlayer<void>(
-        context,
-        detail: _entry.toDramaDetail(),
-        initialIndex: 0,
-        repository: widget.repository,
-        store: widget.store,
-      );
+      _playEmbedded(_entry.toDramaDetail());
     } finally {
       if (mounted) setState(() => _checking = false);
     }
@@ -3604,18 +3618,7 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
         .map((e) => e.trim())
         .where((e) => e.isNotEmpty)
         .toList();
-    return Scaffold(
-      appBar: AppBar(
-        title: Text(_entry.displayTitle),
-        actions: [
-          IconButton(
-            icon: const Icon(Icons.healing_outlined),
-            tooltip: '修复这条链接',
-            onPressed: _repairThis,
-          ),
-        ],
-      ),
-      body: ListView(
+    final content = ListView(
         padding: const EdgeInsets.all(16),
         children: [
           GestureDetector(
@@ -3767,6 +3770,34 @@ class _FilmDetailPageState extends State<FilmDetailPage> {
                   : const Icon(Icons.chevron_right),
               onTap: _p2pBusy ? null : _playMagnetP2p,
             ),
+        ],
+    );
+    return Scaffold(
+      appBar: AppBar(
+        title: Text(_entry.displayTitle),
+        actions: [
+          IconButton(
+            icon: const Icon(Icons.healing_outlined),
+            tooltip: '修复这条链接',
+            onPressed: _repairThis,
+          ),
+        ],
+      ),
+      // 内嵌播区固定在滚动区之上（与主详情页同口径）。
+      body: Column(
+        children: [
+          if (_embeddedDetail != null)
+            DetailEmbeddedPlayer(
+              key: _embeddedKey,
+              detail: _embeddedDetail!,
+              initialIndex: 0,
+              repository: widget.repository,
+              store: widget.store,
+              onClose: _closeEmbedded,
+              playerFactory: widget.playerFactory,
+              videoBuilder: widget.videoBuilder,
+            ),
+          Expanded(child: content),
         ],
       ),
     );

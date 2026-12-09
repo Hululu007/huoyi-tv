@@ -24,13 +24,14 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:flutter/material.dart';
+import 'package:media_kit/media_kit.dart';
 
 import '../core_bridge.dart';
 import '../crosssite_probe.dart';
 import '../frame_stills.dart';
 import '../local_store.dart';
 import '../models.dart';
-import '../player_picker.dart';
+import '../detail_embedded_player.dart';
 import 'actress_avatar.dart';
 import 'actress_magnet_enrich.dart';
 import 'actress_magnet_play.dart';
@@ -125,6 +126,8 @@ class MountedLibraryDetailPage extends StatefulWidget {
     this.playProbe,
     this.magnetLauncher,
     this.onPlay,
+    this.playerFactory,
+    this.videoBuilder,
   });
 
   final String mountPath;
@@ -142,6 +145,10 @@ class MountedLibraryDetailPage extends StatefulWidget {
   final MountedPlayProbe? playProbe;
   final MagnetLineLauncher? magnetLauncher;
   final MountedPlayHandler? onPlay;
+  @visibleForTesting
+  final Player Function()? playerFactory;
+  @visibleForTesting
+  final Widget Function(Widget controls)? videoBuilder;
 
   @override
   State<MountedLibraryDetailPage> createState() =>
@@ -151,6 +158,13 @@ class MountedLibraryDetailPage extends StatefulWidget {
 class _MountedLibraryDetailPageState extends State<MountedLibraryDetailPage> {
   MountedRowOverlay? _overlay;
   bool _playBusy = false;
+
+  /// 内嵌播放会话（详情内播定版：本页点播不推播放器页）。
+  /// null = 没在播；起播换新 key 重建播放器，关播清掉回详情。
+  DramaDetail? _embeddedDetail;
+  int _embeddedIndex = 0;
+  double _embeddedPosition = 0;
+  GlobalKey? _embeddedKey;
   bool _magnetBusy = false;
   String _magnetStatus = '';
   bool _coverRepairStarted = false;
@@ -548,7 +562,7 @@ class _MountedLibraryDetailPageState extends State<MountedLibraryDetailPage> {
       handler(detail, initialIndex);
       return;
     }
-    if (!mounted) return;
+    if (!mounted || detail.episodes.isEmpty) return;
     // 记忆播放：按这一集的断点续（没有断点就是 0、从头播）。
     final position =
         initialIndex >= 0 && initialIndex < detail.episodes.length
@@ -557,21 +571,23 @@ class _MountedLibraryDetailPageState extends State<MountedLibraryDetailPage> {
             detail.episodes[initialIndex].number,
           )
         : 0.0;
-    unawaited(
-      pushPlayer(
-        context,
-        detail: detail,
-        initialIndex: initialIndex,
-        initialPosition: position,
-        resumeScopeId: _resumeScope,
-        repository: widget.repository,
-        store: widget.store,
-        // 真起播才截帧补剧照（2026-11-30）：派发不算起播，
-        // 等播放器的起播成功信号，见 _captureFrameStills。
-        onPlaybackStarted: (_, plan, _) =>
-            unawaited(_captureFrameStills(plan)),
-      ),
-    );
+    // 详情内播定版：本页内嵌起播，不推播放器页（不论播放器
+    // 偏好；xigua 只管非详情入口）。断点作用域与截帧回调与
+    // 推页时代同一口径。
+    setState(() {
+      _embeddedDetail = detail;
+      _embeddedIndex = initialIndex;
+      _embeddedPosition = position;
+      _embeddedKey = GlobalKey();
+    });
+  }
+
+  void _closeEmbedded() {
+    if (_embeddedDetail == null) return;
+    setState(() {
+      _embeddedDetail = null;
+      _embeddedKey = null;
+    });
   }
 
   /// 起播后截帧补剧照（2026-11-30）：覆盖层剧照为空、有番
@@ -853,9 +869,7 @@ class _MountedLibraryDetailPageState extends State<MountedLibraryDetailPage> {
     final overlay = _overlay ?? const MountedRowOverlay();
     final episodes = _episodes;
     final code = _code;
-    return Scaffold(
-      appBar: AppBar(title: Text('挂载库 · ${widget.mountName}')),
-      body: ListView(
+    final content = ListView(
         padding: const EdgeInsets.fromLTRB(16, 12, 16, 32),
         children: [
           Row(
@@ -1076,6 +1090,32 @@ class _MountedLibraryDetailPageState extends State<MountedLibraryDetailPage> {
               color: Theme.of(context).colorScheme.outline,
             ),
           ),
+        ],
+    );
+    return Scaffold(
+      appBar: AppBar(title: Text('挂载库 · ${widget.mountName}')),
+      // 内嵌播区固定在滚动区之上（与主详情页同口径）：开播后
+      // 播区不随内容滑走，全屏只改播区高度。
+      body: Column(
+        children: [
+          if (_embeddedDetail != null)
+            DetailEmbeddedPlayer(
+              key: _embeddedKey,
+              detail: _embeddedDetail!,
+              initialIndex: _embeddedIndex,
+              initialPosition: _embeddedPosition,
+              resumeScopeId: _resumeScope,
+              repository: widget.repository,
+              store: widget.store,
+              onClose: _closeEmbedded,
+              // 真起播才截帧补剧照（2026-11-30）：派发不算起播，
+              // 等播放器的起播成功信号，见 _captureFrameStills。
+              onPlaybackStarted: (_, plan, _) =>
+                  unawaited(_captureFrameStills(plan)),
+              playerFactory: widget.playerFactory,
+              videoBuilder: widget.videoBuilder,
+            ),
+          Expanded(child: content),
         ],
       ),
     );

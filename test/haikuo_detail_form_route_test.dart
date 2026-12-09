@@ -19,8 +19,12 @@ void main() {
     has('var pageIsDetail = false;');
     has('function isDetailFormPage(items, ruleColType)');
     has('function isPlayLinkUrl(rawUrl)');
-    // 首项带图 + 选集形态入口：text_2..text_9、按钮/标题行 + 播放入口地址。
-    has('if (!itemPic(head)) return false;');
+    // 头项形态（带图/海报列）或简介正文 + 选集形态入口：
+    // text_2..text_9、按钮/标题行 + 播放入口地址；无海报详情
+    // 靠简介正文佐证（2026-12-09 详情内播定版放宽）。
+    has('var headOk = !!itemPic(head)');
+    has('if (!headOk && !hasSynopsis) return false;');
+    has("type: 'pageForm'");
     has("if (/^text_[2-9]\$/.test(col)) return true;");
     has("col === 'flex_button' || col === 'scroll_button'");
     has("col === 'text_1' || col === 'text_center_1'");

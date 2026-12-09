@@ -27,7 +27,6 @@ import 'models.dart';
 import 'package:media_kit/media_kit.dart';
 
 import 'playback_queue.dart';
-import 'player_picker.dart';
 import 'player_screen.dart';
 import 'widgets.dart';
 import 'sources_screen.dart';
@@ -145,8 +144,8 @@ class DetailScreen extends StatefulWidget {
   /// 重试重探回调（演员库点卡流程注入）：播放器报错屏点“重试播放”
   /// 时调——调用方先把链 resetForRetry 再重探，返回下一条可播
   /// 线路；返回 null 表示重探无果，播放器再原地重播同一集。
-  /// 不传时重试行为与此前一字不差。只接推出去的播放页，内嵌
-  /// 播放器不接（内嵌没有可弹的路由，误接会把详情页本身弹掉）。
+  /// 不传时重试行为与此前一字不差。详情内播定版后接内嵌跨站
+  /// 会话（换内嵌会话播新线，不弹栈）。
   final Future<DetailNextLine?> Function()? onRetryProbe;
 
   /// 标签点击回调：以 sourceId + tagId 打开该标签的目录列表。
@@ -334,6 +333,30 @@ class _DetailScreenState extends State<DetailScreen> {
   double _embeddedPosition = 0;
   GlobalKey? _embeddedKey;
   bool _embeddedFullscreen = false;
+
+  /// 内嵌会话的详情覆盖：跨站线路 / 115 直达 / 磁力 P2P 起播的
+  /// detail 不是本页 [_detail]（对方站详情或临时拼的单集直链），
+  /// 内嵌播放器播它、选集区仍是本页的。null = 播本页主线路
+  /// （[_play] 那条）。详情起源播放一律内嵌（2026-12-09 定版：
+  /// 点播不跳播放器页），不再有推页会话。
+  DramaDetail? _embeddedDetail;
+
+  /// 内嵌会话的断点作用域覆盖（跨站/115/磁力按宿主作品存读）；
+  /// 主线路为 null，播放器按 detail 自身现拼。
+  String? _embeddedResumeScopeId;
+
+  /// 内嵌会话的播放队列（跨站/115/磁力沿用推页时代传的
+  /// widget.queue；主线路内嵌历史上不带队列，保持不变）。
+  PlaybackQueue? _embeddedQueue;
+
+  /// 内嵌会话是否走主线路回调口径（耗尽换线/缓存回落/起播记账
+  /// 在 [_embeddedPlayer] 里按本页状态现算）；跨站/115/磁力会话
+  /// 用下面三件显式回调，不与主线路口径混。
+  bool _embeddedMainLine = true;
+  void Function(BuildContext)? _embeddedOnExhausted;
+  Future<bool> Function(BuildContext)? _embeddedOnRetryProbe;
+  void Function(BuildContext, PlaybackPlan, int episodeIndex)?
+  _embeddedOnStarted;
   late final int _profileEpoch;
   ViewingExperienceSettings _viewing = const ViewingExperienceSettings();
   TmdbConfig _tmdbConfig = const TmdbConfig();
@@ -1457,9 +1480,8 @@ class _DetailScreenState extends State<DetailScreen> {
     }
   }
 
-  /// 115 播放：取直链后在本页直达正式播放器（与在线线路
-  /// 同一条 pushPlayer 路径），不跳网盘页找文件（2026-11-26
-  /// 用户令）。
+  /// 115 播放：取直链后在本页内嵌起播，不跳网盘页找文件、
+  /// 也不跳播放器页（2026-11-26 用户令＋详情内播定版）。
   Future<void> _playPan115Line() async {
     final gateway = widget.pan115Gateway;
     final file = _pan115File;
@@ -1485,31 +1507,27 @@ class _DetailScreenState extends State<DetailScreen> {
         }, 1),
       ],
     );
-    await _pushDirectDetail(detail);
+    await _playDirectDetailEmbedded(detail);
   }
 
-  /// 直达详情推正式播放器（115 已存文件专用）：解析/嗅探
-  /// 只负责取链，地址连请求头递给正式播放器（pushPlayer），
-  /// 不在网页里播（2026-11-26 16:59 令）。原是在线线路区
-  /// 点播的帮手，名单隐藏后在线线路改走后台自动链接入，
-  /// 这里只剩 115 直达一个调用方；播成功照旧记线路缓存
-  /// （见 _recordLineSuccess）。
-  Future<void> _pushDirectDetail(DramaDetail detail) async {
+  /// 直达详情内嵌起播（115 已存文件 / 磁力 115 结论）：解析/
+  /// 嗅探只负责取链，地址连请求头递给本页内嵌播放器，不在
+  /// 网页里播（2026-11-26 16:59 令），也不推播放器页（详情
+  /// 内播定版）。播成功照旧记线路缓存（见 _recordLineSuccess）。
+  Future<void> _playDirectDetailEmbedded(DramaDetail detail) async {
+    if (detail.episodes.isEmpty || !mounted) return;
     _frameService.cancel();
     // 直达详情的 drama.id 是临时拼的（pan115:<文件>/pan115:magnet:…），
     // 断点按宿主作品存读：作用域传宿主、起播位置也按宿主查，
     // 否则存了读不回（旧病）。
     final hostScope = resumeScopeId(widget.drama.source, widget.drama.id);
-    await pushPlayer<void>(
-      context,
-      detail: detail,
-      initialIndex: 0,
-      initialPosition: widget.store.resumeStartForScope(hostScope, 1),
+    _startEmbedded(
+      detailOverride: detail,
+      index: 0,
+      position: widget.store.resumeStartForScope(hostScope, 1),
       resumeScopeId: hostScope,
-      repository: widget.repository,
-      store: widget.store,
       queue: widget.queue,
-      onPlaybackStarted: (_, plan, startedIndex) {
+      onStarted: (_, plan, startedIndex) {
         _recordLineSuccess(
           sourceId: detail.drama.source,
           lineDetail: detail,
@@ -1520,9 +1538,61 @@ class _DetailScreenState extends State<DetailScreen> {
         unawaited(_maybeCaptureFrameStills(plan));
       },
     );
-    if (mounted) {
-      setState(() {});
-    }
+  }
+
+  /// 起一个内嵌播放会话（详情起源播放的唯一落点）：主线路
+  /// （detailOverride 为 null、走主线路回调口径）与跨站/115/
+  /// 磁力（带覆盖详情与显式回调）共用。每次起播换新 GlobalKey
+  /// 重建播放器；同位守卫在 [_play] 里、只认主线路会话。
+  void _startEmbedded({
+    DramaDetail? detailOverride,
+    required int index,
+    required double position,
+    bool fullscreen = false,
+    String? resumeScopeId,
+    PlaybackQueue? queue,
+    void Function(BuildContext)? onExhausted,
+    Future<bool> Function(BuildContext)? onRetryProbe,
+    void Function(BuildContext, PlaybackPlan, int episodeIndex)? onStarted,
+  }) {
+    if (!mounted) return;
+    setState(() {
+      _embeddedDetail = detailOverride;
+      _embeddedIndex = index;
+      _embeddedPosition = position;
+      _embeddedKey = GlobalKey();
+      _embeddedFullscreen = fullscreen;
+      _embeddedResumeScopeId = resumeScopeId;
+      _embeddedQueue = queue;
+      _embeddedMainLine = detailOverride == null;
+      _embeddedOnExhausted = onExhausted;
+      _embeddedOnRetryProbe = onRetryProbe;
+      _embeddedOnStarted = onStarted;
+    });
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted && _detailScroll.hasClients) {
+        _detailScroll.animateTo(
+          0,
+          duration: const Duration(milliseconds: 200),
+          curve: Curves.easeOut,
+        );
+      }
+    });
+  }
+
+  /// 清内嵌会话字段（不调 setState，调用方在自己的 setState
+  /// 里用；整关走 [_closeEmbedded]）。
+  void _resetEmbeddedSession() {
+    _embeddedIndex = null;
+    _embeddedFullscreen = false;
+    _embeddedKey = null;
+    _embeddedDetail = null;
+    _embeddedResumeScopeId = null;
+    _embeddedQueue = null;
+    _embeddedMainLine = true;
+    _embeddedOnExhausted = null;
+    _embeddedOnRetryProbe = null;
+    _embeddedOnStarted = null;
   }
 
   /// 海报点按（2026-11-26 直达口径）：115 已存该番号文件
@@ -2039,61 +2109,22 @@ class _DetailScreenState extends State<DetailScreen> {
     if (!mounted || _profileEpoch != widget.store.profileEpoch) {
       return;
     }
-    if (selectedPlayer(widget.store) == AppPlayer.xigua) {
-      await pushPlayer<void>(
-        context,
-        detail: detail,
-        initialIndex: index,
-        initialPosition: position,
-        repository: widget.repository,
-        store: widget.store,
-        queue: widget.queue,
-        startFullscreen: fullscreen,
-        onPlaybackExhausted: widget.nextLineOnExhausted != null
-            ? _onPushedPlayerExhausted
-            : _isCacheAttachedDetail(rawDetail)
-            ? _onPushedCacheLineExhausted
-            : _codeLineAttachedDetail != null ||
-                  _reservedLineServable ||
-                  (_preparedBackups.isNotEmpty && rawDetail.episodes.length == 1)
-            ? (context) => unawaited(
-                _onAttachedLineExhausted(
-                  pushed: true,
-                  playerContext: context,
-                ),
-              )
-            : null,
-        onPlaybackStarted: (_, plan, startedIndex) =>
-            _onMainLineStarted(plan, startedIndex),
-      );
-      if (mounted) {
-        setState(() {});
-      }
-      return;
-    }
-    if (_embeddedIndex == index && _embeddedKey != null) {
+    // 详情内播定版：不论播放器偏好（guo/xigua）都走本页内嵌，
+    // 不推播放器页。内嵌统一用 guo 播放器（embedded/全屏/关闭/
+    // 切集回调齐全）；xigua 选项本身保留，非详情入口（下载/历史
+    // 直达/列表点卡）仍按偏好走 xigua。覆盖装保留的 xigua 偏好
+    // 不再让详情点播跳页。
+    if (_embeddedMainLine &&
+        _embeddedDetail == null &&
+        _embeddedIndex == index &&
+        _embeddedKey != null) {
       if (fullscreen && !_embeddedFullscreen) {
         setState(() => _embeddedFullscreen = true);
       }
       return;
     }
-    setState(() {
-      _embeddedIndex = index;
-      _embeddedPosition = position;
-      _embeddedKey = GlobalKey();
-      _embeddedFullscreen = fullscreen;
-    });
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (mounted && _detailScroll.hasClients) {
-        _detailScroll.animateTo(
-          0,
-          duration: const Duration(milliseconds: 200),
-          curve: Curves.easeOut,
-        );
-      }
-    });
+    _startEmbedded(index: index, position: position, fullscreen: fullscreen);
   }
-
   bool _hasAudioLine(DramaDetail detail) => detail.episodes.any(
     (episode) => (episode.raw['routes'] as List? ?? const []).isNotEmpty,
   );
@@ -2115,9 +2146,11 @@ class _DetailScreenState extends State<DetailScreen> {
     return detail.withEpisodes(displayed);
   }
 
-  /// 跨站选线路起播：与本源线路同一条播放链（pushPlayer），
-  /// 详情与集序号来自探活取回的对方站源详情。换线回调非空时
-  /// （演员库点卡流程），播耗尽继续向回调要下一条线路。
+  /// 跨站选线路起播：详情页内嵌播对方站源详情（详情内播
+  /// 定版，不推播放器页），集序号来自探活取回的对方详情。
+  /// 换线回调非空时（演员库点卡流程），播耗尽继续向回调要
+  /// 下一条线路、重试先重探（见 [_onEmbeddedExhausted] /
+  /// [_onEmbeddedRetry]，语义与推页时代一致、只是不弹栈）。
   Future<void> _playCrossSite(DramaDetail detail, int index) async {
     if (index < 0 ||
         index >= detail.episodes.length ||
@@ -2125,24 +2158,23 @@ class _DetailScreenState extends State<DetailScreen> {
       return;
     }
     _frameService.cancel();
-    await pushPlayer<void>(
-      context,
-      detail: detail,
-      initialIndex: index,
+    _startEmbedded(
+      detailOverride: detail,
+      index: index,
+      position: 0,
       // 跨站线路的 detail 是对方站的：断点按宿主作品存读（集号按
-      // 对方详情的集序对位），重开同一部时才查得回。
+      // 对方详情的集序对位），重开同一部时才查得回。起播位置 0
+      // 时播放器按作用域自查断点（与推页时代同一口径）。
       resumeScopeId: resumeScopeId(widget.drama.source, widget.drama.id),
-      repository: widget.repository,
-      store: widget.store,
       queue: widget.queue,
-      onPlaybackExhausted: widget.nextLineOnExhausted == null
+      onExhausted: widget.nextLineOnExhausted == null
           ? null
-          : _onPushedPlayerExhausted,
-      onRetryProbe: widget.onRetryProbe == null ? null : _onPlayerRetry,
+          : _onEmbeddedExhausted,
+      onRetryProbe: widget.onRetryProbe == null ? null : _onEmbeddedRetry,
       // 跨站选线路点播成功 → 这条搜线线路存缓存（链回调
       // 在场的演员库点卡流程不归这里：它的线路来源混着库
       // 线路，来源判不清，不许乱存）。
-      onPlaybackStarted:
+      onStarted:
           widget.nextLineOnExhausted == null && widget.onRetryProbe == null
           ? (_, plan, startedIndex) => _recordLineSuccess(
               sourceId: detail.drama.source,
@@ -2152,58 +2184,35 @@ class _DetailScreenState extends State<DetailScreen> {
             )
           : null,
     );
-    if (mounted) {
-      setState(() {});
-    }
   }
 
-  /// 内嵌播放耗尽：向换线回调要下一条线路，有就关内嵌、推新线
-  /// 路的播放页；链耗尽时什么都不做，内嵌播放器原错误界面留着
-  /// （不另弹提示，避免与播放器自身的错误提示打架）。
+  /// 内嵌播放耗尽：向换线回调要下一条线路，有就换内嵌会话
+  /// 播新线路（不推页）；链耗尽时什么都不做，内嵌播放器原
+  /// 错误界面留着（不另弹提示，避免与播放器自身的错误提示
+  /// 打架）。换线等待期间用户已关播/换播别的会话时不顶替。
   Future<void> _onEmbeddedExhausted(BuildContext _) async {
     final nextLine = widget.nextLineOnExhausted;
     if (nextLine == null || !mounted) return;
+    final beforeKey = _embeddedKey;
     final next = await nextLine();
     if (!mounted || _profileEpoch != widget.store.profileEpoch) return;
     if (next == null) return;
-    _closeEmbedded();
+    if (_embeddedKey != beforeKey) return;
     await _playCrossSite(next.detail, next.episodeIndex);
   }
 
-  /// 推出去的播放页耗尽：弹掉当前播放页，换链上下一条线路；链
-  /// 耗尽时什么都不做，播放器原错误界面留着。
-  Future<void> _onPushedPlayerExhausted(BuildContext playerContext) async {
-    if (!mounted) return;
-    final route = ModalRoute.of(playerContext);
-    if (route == null || !route.isCurrent) return;
-    final nextLine = widget.nextLineOnExhausted;
-    if (nextLine == null) return;
-    final next = await nextLine();
-    if (!mounted || _profileEpoch != widget.store.profileEpoch) return;
-    if (next == null) return;
-    // 换线等待期间用户可能已手动退出：再验一次路由仍在最上层，
-    // 且播放器 context 仍挂载。
-    if (!route.isCurrent || !playerContext.mounted) return;
-    Navigator.of(playerContext).pop();
-    if (!mounted) return;
-    await _playCrossSite(next.detail, next.episodeIndex);
-  }
-
-  /// 推出去的播放页重试：先让调用方把链 resetForRetry 重探一遍，
-  /// 有新线就弹掉当前播放页、换新线播；重探无果返回 false，
-  /// 播放器再原地重播同一集。
-  Future<bool> _onPlayerRetry(BuildContext playerContext) async {
+  /// 内嵌播放重试：先让调用方把链 resetForRetry 重探一遍，
+  /// 有新线就换内嵌会话播新线；重探无果返回 false，播放器
+  /// 再原地重播同一集。等待期间会话已换掉时返回 false 不顶替。
+  Future<bool> _onEmbeddedRetry(BuildContext _) async {
     if (!mounted) return false;
-    final route = ModalRoute.of(playerContext);
-    if (route == null || !route.isCurrent) return false;
     final retryProbe = widget.onRetryProbe;
     if (retryProbe == null) return false;
+    final beforeKey = _embeddedKey;
     final next = await retryProbe();
     if (!mounted || _profileEpoch != widget.store.profileEpoch) return false;
     if (next == null) return false;
-    if (!route.isCurrent || !playerContext.mounted) return false;
-    Navigator.of(playerContext).pop();
-    if (!mounted) return false;
+    if (_embeddedKey != beforeKey) return false;
     await _playCrossSite(next.detail, next.episodeIndex);
     return true;
   }
@@ -2490,6 +2499,10 @@ class _DetailScreenState extends State<DetailScreen> {
     });
     _codeLineAttachedDetail = attached;
     _codeLineFromCache = fromCache;
+    // 用户已在内嵌播跨站/115/磁力会话时，接入只摆线路不抢播：
+    // 自动开播不许顶掉正在播的那条（推页时代它在播放页上层、
+    // 本页自动开播也够不着它）。
+    if (_embeddedIndex != null && !_embeddedMainLine) return;
     final index = candidate.episodeIndex.clamp(0, found.episodes.length - 1);
     unawaited(_play(index));
   }
@@ -2669,16 +2682,6 @@ class _DetailScreenState extends State<DetailScreen> {
     );
   }
 
-  /// 当前要播的这份详情是不是缓存接入的那份（推出去的播
-  /// 放页挂失效回调时认）。
-  bool _isCacheAttachedDetail(DramaDetail detail) {
-    final attached = _codeLineAttachedDetail;
-    return _codeLineFromCache &&
-        attached != null &&
-        detail.drama.id == attached.drama.id &&
-        detail.drama.source == attached.drama.source;
-  }
-
   /// 缓存线路点播耗尽（错误界面已出）且这家在本页还没播
   /// 成功过 → 判定地址已死：删掉这家缓存、退回接入前的
   /// 空详情、重跑接入（先看缓存里还有没有别家，没有就真
@@ -2735,46 +2738,20 @@ class _DetailScreenState extends State<DetailScreen> {
     await _fallbackFromCachedLine(failedSource: failedSource);
   }
 
-  /// 推出去的播放页里缓存线路耗尽：弹掉播放页再走缓存回
-  /// 落。链回调在场时走 _onPushedPlayerExhausted，不归这里。
-  Future<void> _onPushedCacheLineExhausted(BuildContext playerContext) async {
-    if (!mounted) return;
-    final route = ModalRoute.of(playerContext);
-    if (route == null || !route.isCurrent) return;
-    final now = _detail;
-    if (now == null || !_codeLineFromCache) return;
-    if (_lineSuccessSources.contains(now.drama.source)) return;
-    Navigator.of(playerContext).pop();
-    if (!mounted) return;
-    await _fallbackFromCachedLine(failedSource: now.drama.source);
-  }
-
   /// 播中自动换线（2026-11-29 用户令）：接入的搜线线路在
   /// 播耗尽、或库线路（单集番号作品）播死 → 不弹名单，按
   /// 速度序自动切下一条（见 [_switchToNextCodeLine]）；全
   /// 灭什么都不做，播放器原错误界面留着。缓存接入的线路
   /// 不走这里（走缓存失效回落删线重搜，见
-  /// [_onEmbeddedCacheLineExhausted]）。
-  Future<void> _onAttachedLineExhausted({
-    required bool pushed,
-    BuildContext? playerContext,
-  }) async {
+  /// [_onEmbeddedCacheLineExhausted]）。详情内播定版后只有
+  /// 内嵌一条路，推页时代的弹栈分支已删。
+  Future<void> _onAttachedLineExhausted() async {
     if (!mounted) return;
-    final currentIndex = pushed
-        ? _lastStartedEpisodeIndex
-        : (_embeddedIndex ?? _lastStartedEpisodeIndex);
-    if (pushed) {
-      final route = ModalRoute.of(playerContext!);
-      if (route == null || !route.isCurrent) return;
-      Navigator.of(playerContext).pop();
-      if (!mounted) return;
-      await _switchToNextCodeLine(currentIndex);
-      return;
-    }
-    // 内嵌：先试切线，切中了才换播区；全灭什么都不做，
-    // 播放器原错误界面留着（本函数头口径）。旧实现先关
-    // 再切，全灭时播放器被无声关掉、错误界面跟着没了，
-    // 与口径矛盾（2026-11-30 定性修复）。
+    final currentIndex = _embeddedIndex ?? _lastStartedEpisodeIndex;
+    // 先试切线，切中了才换播区；全灭什么都不做，播放器原
+    // 错误界面留着（本函数头口径）。旧实现先关再切，全灭时
+    // 播放器被无声关掉、错误界面跟着没了，与口径矛盾
+    // （2026-11-30 定性修复）。
     final beforeKey = _embeddedKey;
     final switched = await _switchToNextCodeLine(currentIndex);
     if (!switched || !mounted) return;
@@ -3166,11 +3143,7 @@ class _DetailScreenState extends State<DetailScreen> {
 
   void _closeEmbedded() {
     if (_embeddedIndex == null) return;
-    setState(() {
-      _embeddedIndex = null;
-      _embeddedFullscreen = false;
-      _embeddedKey = null;
-    });
+    setState(_resetEmbeddedSession);
     // 内嵌播放时可能新截了帧，关播后刷新一次，网格卡立即换上帧图。
     unawaited(_loadFrameKeys());
   }
@@ -3199,9 +3172,13 @@ class _DetailScreenState extends State<DetailScreen> {
     List<Episode> episodes, {
     required double fullscreenHeight,
   }) {
-    if (_embeddedIndex == null || _detail == null) return null;
-    final index = _embeddedIndex!.clamp(0, episodes.length - 1);
-    final nonVideo = nonVideoKindOfEpisode(episodes[index]) != null;
+    if (_embeddedIndex == null) return null;
+    // 会话集表：跨站/115/磁力会话播覆盖详情的集，本页集数
+    // 为空（磁力/115 作品）时播区照样出，不认本页 episodes。
+    final sessionEpisodes = _embeddedDetail?.episodes ?? episodes;
+    if (sessionEpisodes.isEmpty) return null;
+    final index = _embeddedIndex!.clamp(0, sessionEpisodes.length - 1);
+    final nonVideo = nonVideoKindOfEpisode(sessionEpisodes[index]) != null;
     return Column(
       crossAxisAlignment: CrossAxisAlignment.stretch,
       children: [
@@ -3226,13 +3203,16 @@ class _DetailScreenState extends State<DetailScreen> {
   }
 
   Widget _embeddedPlayer() {
-    final detail = _displayDetail(_detail!);
+    final override = _embeddedDetail;
+    final detail = override ?? _displayDetail(_detail!);
     final index = _embeddedIndex!.clamp(0, detail.episodes.length - 1);
     return PlayerScreen(
       key: _embeddedKey,
       detail: detail,
       initialIndex: index,
       initialPosition: _embeddedPosition,
+      resumeScopeId: _embeddedResumeScopeId,
+      queue: _embeddedQueue,
       repository: widget.repository,
       store: widget.store,
       embedded: true,
@@ -3242,11 +3222,14 @@ class _DetailScreenState extends State<DetailScreen> {
       onEmbeddedIndexChanged: (value) {
         if (mounted) setState(() => _embeddedIndex = value);
       },
-      // 耗尽落点：链回调在场走链换线；缓存接入的线路走缓
-      // 存失效回落；搜线接入的线路与备好备选的单集库线路
-      // 走按速度序自动换线；其余不挂（播放器原错误界面照
-      // 旧）。
-      onPlaybackExhausted: widget.nextLineOnExhausted != null
+      // 耗尽落点：跨站/115/磁力会话用起播时带的显式回调；
+      // 主线路会话按本页状态现算——链回调在场走链换线，缓存
+      // 接入的线路走缓存失效回落，搜线接入的线路与备好备选
+      // 的单集库线路走按速度序自动换线，其余不挂（播放器原
+      // 错误界面照旧）。
+      onPlaybackExhausted: !_embeddedMainLine
+          ? _embeddedOnExhausted
+          : widget.nextLineOnExhausted != null
           ? _onEmbeddedExhausted
           : _codeLineFromCache
           ? _onEmbeddedCacheLineExhausted
@@ -3255,11 +3238,15 @@ class _DetailScreenState extends State<DetailScreen> {
                 (_preparedBackups.isNotEmpty &&
                     _detail != null &&
                     _detail!.episodes.length == 1)
-          ? (_) => unawaited(_onAttachedLineExhausted(pushed: false))
+          ? (_) => unawaited(_onAttachedLineExhausted())
           : null,
-      // 起播成功落点：接入的搜线/缓存线路真播起来了才存
-      // 缓存（见 _onMainLineStarted 的来源判定）。
-      onPlaybackStarted: (_, plan, index) => _onMainLineStarted(plan, index),
+      onRetryProbe: _embeddedMainLine ? null : _embeddedOnRetryProbe,
+      // 起播成功落点：显式会话用自带回调（跨站/115 记线路
+      // 缓存）；主线路接入的搜线/缓存线路真播起来了才存缓存
+      // （见 _onMainLineStarted 的来源判定）。
+      onPlaybackStarted: _embeddedMainLine
+          ? (_, plan, index) => _onMainLineStarted(plan, index)
+          : _embeddedOnStarted,
       playerFactory: widget.playerFactory,
       videoBuilder: widget.videoBuilder,
     );
@@ -3469,9 +3456,15 @@ class _DetailScreenState extends State<DetailScreen> {
                             const VerticalDivider(width: 1),
                           Expanded(
                             child:
-                                _loading || _error != null || episodes.isEmpty
+                                // 内嵌会话在场（跨站/115/磁力）时右栏
+                                // 先出播区：本页集数为空/加载中/文件夹
+                                // 形态都不许把正在播的播区盖掉。
+                                _embeddedIndex == null &&
+                                        (_loading ||
+                                            _error != null ||
+                                            episodes.isEmpty)
                                 ? _episodeStatus()
-                                : showFolder
+                                : showFolder && _embeddedIndex == null
                                 ? Column(
                                     children: [
                                       _folderHeader(),
@@ -4477,11 +4470,11 @@ class _DetailScreenState extends State<DetailScreen> {
       switch (outcome.kind) {
         case MagnetLineOutcomeKind.p2p:
           final drama = widget.drama;
-          // P2P 回环地址是会话级的，不走 _pushDirectDetail
-          // 的线路缓存记账（免得把失效的本机地址记成线路）。
-          await pushPlayer<void>(
-            context,
-            detail: DramaDetail(
+          // P2P 回环地址是会话级的，不走 _playDirectDetailEmbedded
+          // 的线路缓存记账（免得把失效的本机地址记成线路）；详情
+          // 内播定版：本页内嵌起播，不推播放器页。
+          _startEmbedded(
+            detailOverride: DramaDetail(
               Drama(
                 id: 'p2p:magnet:${avId.isEmpty ? drama.id : avId}',
                 source: 'p2p',
@@ -4499,12 +4492,12 @@ class _DetailScreenState extends State<DetailScreen> {
                 }, 1),
               ],
             ),
-            initialIndex: 0,
+            index: 0,
+            position: 0,
             // P2P 的 detail.id 是拼的（p2p:magnet:<番号>）：断点按
-            // 宿主作品存读，与 115 直达同一口径。
+            // 宿主作品存读，与 115 直达同一口径（位置 0 时播放器
+            // 按作用域自查断点）。
             resumeScopeId: resumeScopeId(drama.source, drama.id),
-            repository: widget.repository,
-            store: widget.store,
             queue: widget.queue,
           );
         case MagnetLineOutcomeKind.drive:
@@ -4531,7 +4524,7 @@ class _DetailScreenState extends State<DetailScreen> {
     switch (outcome.kind) {
       case MagnetPlayOutcomeKind.playable:
         final drama = widget.drama;
-        await _pushDirectDetail(
+        await _playDirectDetailEmbedded(
           DramaDetail(
             Drama(
               id: 'pan115:magnet:${drama.id}',
@@ -5122,7 +5115,7 @@ class _DetailScreenState extends State<DetailScreen> {
               if (_audioLine) {
                 setState(() {
                   _audioLine = false;
-                  _embeddedIndex = null;
+                  _resetEmbeddedSession();
                 });
               }
             },
@@ -5135,7 +5128,7 @@ class _DetailScreenState extends State<DetailScreen> {
               if (!_audioLine) {
                 setState(() {
                   _audioLine = true;
-                  _embeddedIndex = null;
+                  _resetEmbeddedSession();
                 });
               }
             },

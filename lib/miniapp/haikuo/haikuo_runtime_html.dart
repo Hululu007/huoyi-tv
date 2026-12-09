@@ -270,6 +270,16 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
   // fromDetail）用，渲染分流仍只认 isDetail。每次 render() 重算；
   // renderText/renderGallery 显示非条目内容时清掉。
   var pageIsDetail = false;
+  // 已上报给原生的页面形态（去重）：原生据此兜底播放路由——
+  // play 消息的 detail 标记缺失/漏标时，只要当前页形态是详情
+  // 页就内嵌，不只靠标记（详情内播定版）。
+  var pageFormSent = null;
+  function notifyPageForm() {
+    var value = !!pageIsDetail;
+    if (pageFormSent === value) return;
+    pageFormSent = value;
+    try { native({ type: 'pageForm', detail: value }); } catch (e) {}
+  }
   // 当前详情页的选集条目（按顺序）：点选集发 play 消息时带上，
   // 原生播放器据此显示选集面板；切集时原生调 __haikuoPlayEpisode(i)。
   var currentEpisodes = [];
@@ -3514,6 +3524,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     showBack(true);
     isDetail = false;
     pageIsDetail = false;
+    notifyPageForm();
     var html = '<div class="gallery">';
     urls.forEach(function (u) {
       var src = /^https?:\/\//.test(u) ? u : resolveUrl(u, MY_URL);
@@ -3697,6 +3708,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
   function renderText(text) {
     x5RenderBegin();
     pageIsDetail = false;
+    notifyPageForm();
     listEl.innerHTML = '<div class="empty">' + escapeHtml(String(text).slice(0, 4000)) + '</div>';
   }
   // 当前渲染的条目（updateItem/deleteItem 等动态接口的操作对象，
@@ -3830,10 +3842,20 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
   function isDetailFormPage(items, ruleColType) {
     if (!items || items.length < 2) return false;
     var head = items[0];
-    if (!itemPic(head)) return false;
     var headCol = colTypeOf(head) || ruleColType || '';
     if (headCol === '*') headCol = '';
     if (/^text_[2-9]$/.test(headCol) || headCol === 'rich_text') return false;
+    // 头项形态：带图，或海报类列（movie_1/pic_1 系，图字段
+    // 偶尔为空也还是详情头）；都没有时，页内有简介正文
+    // （rich_text/long_text）也算详情形态——无海报的详情页
+    // 不再漏判成列表推新页。
+    var hasSynopsis = false;
+    for (var j = 1; j < items.length; j++) {
+      var jc = colTypeOf(items[j]) || ruleColType || '';
+      if (jc === 'rich_text' || jc === 'long_text') { hasSynopsis = true; break; }
+    }
+    var headOk = !!itemPic(head) || /^(movie_1|pic_1)/.test(headCol);
+    if (!headOk && !hasSynopsis) return false;
     for (var i = 1; i < items.length; i++) {
       var it = items[i];
       var col = colTypeOf(it) || ruleColType || '';
@@ -3844,6 +3866,10 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
       // 二级详情的播放入口就是 text_center_1 + x5Rule 地址。
       if ((col === 'flex_button' || col === 'scroll_button' ||
           col === 'text_1' || col === 'text_center_1') &&
+          isPlayLinkUrl(it && (it.url || it.link))) return true;
+      // 无列播放入口（详情渲染里 col='' 可播即选集）：只在
+      // 已有简介正文佐证详情形态时才认，免得直链卡片列表误判。
+      if (col === '' && hasSynopsis &&
           isPlayLinkUrl(it && (it.url || it.link))) return true;
     }
     return false;
@@ -3879,6 +3905,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     // 详情形态复判：导航路径没进详情模式的页面，按条目形态再判一次，
     // 只影响本页点按的 fromDetail（内嵌还是推新页），渲染分流不动。
     pageIsDetail = isDetail || isDetailFormPage(items, ruleColType);
+    notifyPageForm();
     if (isDetail) { renderDetail(items); return; }
     var rowsHtml = categoryRowsHtml();
     if (!items.length) {

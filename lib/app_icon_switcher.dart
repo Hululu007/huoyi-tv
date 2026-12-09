@@ -62,8 +62,8 @@ class AppIconSwitchResult {
 const List<AppIconOption> appIconOptions = [
   AppIconOption(
     id: 'default',
-    name: '默认',
-    previewAsset: 'assets/ant_logo.png',
+    name: '默认·草原',
+    previewAsset: 'assets/app_icons/ant_meadow.png',
     aliasSuffix: '',
   ),
   AppIconOption(

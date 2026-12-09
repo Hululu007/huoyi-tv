@@ -39,7 +39,7 @@ void main() {
     });
 
     await pumpPage(tester, switcher: AppIconSwitcher(supportedOverride: true));
-    for (final name in ['默认', '烈焰', '镜头', '蓝窗', '风暴', '草原']) {
+    for (final name in ['默认·草原', '烈焰', '镜头', '蓝窗', '风暴', '草原']) {
       expect(find.text(name), findsOneWidget);
     }
 

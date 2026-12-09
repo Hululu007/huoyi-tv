@@ -82,6 +82,20 @@ object JarBridge {
                     com.github.catvod.net.OkHttp.setFingerprintEnabled(enabled)
                     result.success(mapOf("jarFingerprint" to enabled))
                 }
+                "haikuoJavaCall" -> {
+                    val dexPath = call.argument<String>("dexPath").orEmpty()
+                    val className = call.argument<String>("className").orEmpty()
+                    val method = call.argument<String>("method").orEmpty()
+                    if (dexPath.isEmpty() || className.isEmpty() || method.isEmpty()) {
+                        result.error("jar_invalid", "loadJavaClass 缺少 dex 路径、类名或方法名", null)
+                    } else {
+                        val args = call.argument<List<String>>("args") ?: emptyList()
+                        val soPath = call.argument<String>("soPath").orEmpty()
+                        runAsync(result) {
+                            mapOf("text" to haikuoJavaCall(context, dexPath, className, method, args, soPath))
+                        }
+                    }
+                }
                 "enumerate" -> {
                     val jarPath = call.argument<String>("jarPath").orEmpty()
                     if (jarPath.isEmpty()) {
@@ -910,5 +924,77 @@ object JarBridge {
             is java.io.InputStream -> Triple(200, "application/octet-stream", returned)
             else -> throw IllegalStateException("jar 类 $className.proxy 返回格式错误：需要 [状态码、类型、字节流] 三元组")
         }
+    }
+
+    // 海阔 loadJavaClass/findJavaClass 最小可用版：DexClassLoader 加载
+    // dex/jar，静态方法优先、无参构造实例方法次之；参数按形参类型
+    // 从字符串转换（String/int/long/boolean/double/float），返回值
+    // 转字符串回 JS。soPath 给 native 库目录。
+    private val haikuoJavaInstances = ConcurrentHashMap<String, Any>()
+
+    private fun haikuoJavaCall(
+        context: Context,
+        dexPath: String,
+        className: String,
+        methodName: String,
+        args: List<String>,
+        soPath: String,
+    ): String {
+        val file = File(dexPath.removePrefix("file://"))
+        if (!file.exists()) throw IllegalStateException("loadJavaClass：dex 文件不存在：$dexPath")
+        val loaderKey = "haikuo:" + file.absolutePath
+        val loader = loaders.getOrPut(loaderKey) {
+            val optimized = File(context.codeCacheDir, "haikuo_java")
+            if (!optimized.exists()) optimized.mkdirs()
+            DexClassLoader(
+                file.absolutePath,
+                optimized.absolutePath,
+                soPath.ifEmpty { null },
+                context.classLoader,
+            )
+        }
+        val clazz = try {
+            loader.loadClass(className)
+        } catch (e: Throwable) {
+            throw IllegalStateException("loadJavaClass：类加载失败 $className（${e.message}）")
+        }
+        val candidates = clazz.methods.filter { it.name == methodName && it.parameterCount == args.size } +
+            clazz.declaredMethods.filter { it.name == methodName && it.parameterCount == args.size }
+        if (candidates.isEmpty()) {
+            throw IllegalStateException("loadJavaClass：$className 没有 $methodName(${args.size} 参) 方法")
+        }
+        var lastError: Throwable? = null
+        for (method in candidates.distinct()) {
+            try {
+                method.isAccessible = true
+                val converted = method.parameterTypes.mapIndexed { i, type ->
+                    convertJavaArg(args[i], type)
+                }.toTypedArray()
+                val target = if (java.lang.reflect.Modifier.isStatic(method.modifiers)) {
+                    null
+                } else {
+                    haikuoJavaInstances.getOrPut(loaderKey + ":" + className) {
+                        clazz.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
+                    }
+                }
+                val value = method.invoke(target, *converted)
+                return value?.toString() ?: ""
+            } catch (e: InvocationTargetException) {
+                throw IllegalStateException("loadJavaClass：$methodName 执行失败：${e.targetException?.message}")
+            } catch (e: Throwable) {
+                lastError = e
+            }
+        }
+        throw IllegalStateException("loadJavaClass：$methodName 调用失败：${lastError?.message}")
+    }
+
+    private fun convertJavaArg(raw: String, type: Class<*>): Any = when (type) {
+        String::class.java, Any::class.java -> raw
+        Int::class.javaPrimitiveType, Int::class.javaObjectType -> raw.toInt()
+        Long::class.javaPrimitiveType, Long::class.javaObjectType -> raw.toLong()
+        Boolean::class.javaPrimitiveType, Boolean::class.javaObjectType -> raw.toBoolean()
+        Double::class.javaPrimitiveType, Double::class.javaObjectType -> raw.toDouble()
+        Float::class.javaPrimitiveType, Float::class.javaObjectType -> raw.toFloat()
+        else -> raw
     }
 }

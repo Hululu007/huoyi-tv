@@ -704,9 +704,22 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
 
   // ---------- 海阔虚拟页 hiker:// 解析 ----------
   // 资源标识旗标（官方文档）：请求/比对时自动剥掉，只做标识。
-  var PAGE_FLAG_RE = /#(noLoading|noHistory|noRecordHistory|noRefresh|noPre|autoPage|autoCache|cacheOnly|background|pre|immersiveTheme|fullTheme|readTheme|gameTheme|originalSize|ignoreVideo=true|isVideo=true|ignoreImg=true|isMusic=true|ignoreMusic=true|ignoreM3U8|isM3u8|m3u8)#/g;
+  var PAGE_FLAG_RE = /#(noLoading|noHistory|noRecordHistory|noRefresh|noPre|autoPage|autoCache|cacheOnly|background|pre|immersiveTheme|fullTheme|readTheme|gameTheme|originalSize|memoryPage|autoReader|fastPlayMode|checkMetadata=false|ignoreVideo=true|isVideo=true|ignoreImg=true|isMusic=true|ignoreMusic=true|ignoreM3U8|isM3u8|m3u8)#/g;
+  var THREADS_FLAG_RE = /#threads=\d{1,2}#/g;
   function stripFlags(text) {
-    return String(text || '').replace(PAGE_FLAG_RE, '');
+    return String(text || '').replace(PAGE_FLAG_RE, '').replace(THREADS_FLAG_RE, '');
+  }
+  // 播放旗标捕获（官方 UrlDetector.clearTag 口径）：剥离前读出
+  // fastPlayMode/checkMetadata/threads/noHistory，随 play 消息给播放器。
+  function playFlagsOf(text) {
+    var raw = String(text || '');
+    var flags = {};
+    if (raw.indexOf('#fastPlayMode#') >= 0) flags.fastPlayMode = true;
+    if (raw.indexOf('#checkMetadata=false#') >= 0) flags.checkMetadata = false;
+    if (raw.indexOf('#noHistory#') >= 0 || raw.indexOf('#noRecordHistory#') >= 0) flags.noHistory = true;
+    var tm = /#threads=(\d{1,2})#/.exec(raw);
+    if (tm) flags.threads = parseInt(tm[1], 10);
+    return flags;
   }
   function hasFlag(text, name) {
     return String(text || '').indexOf('#' + name + '#') >= 0;
@@ -1284,7 +1297,49 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     return body;
   }
   function request(url, opt) { return fetch(url, opt); }
+  // post 双形（官方 generatePostOps 口径）：官方形 post(url,{body:{…}})
+  // 对象体转表单串 k=v&k2=v2（值里 & 转义为 ＆＆）、字符串原样、
+  // 其余对象（数组等）转 JSON；我方三参形 post(url,body,opt) 保留
+  // 旧语义（对象体走 fetch 的 JSON 路）。
+  function hkFormBody(obj) {
+    var parts = [];
+    for (var k in obj) {
+      if (!Object.prototype.hasOwnProperty.call(obj, k)) continue;
+      var v = obj[k];
+      if (v === undefined || v === null) v = '';
+      else if (typeof v === 'object') { try { v = JSON.stringify(v); } catch (e) { v = String(v); } }
+      parts.push(String(k) + '=' + String(v).replace(/&/g, '＆＆'));
+    }
+    return parts.join('&');
+  }
+  function hkIsPlainObj(v) {
+    return !!v && typeof v === 'object' && !Array.isArray(v);
+  }
+  function hkOfficialPostOpt(body, opt) {
+    // 返回官方形归一后的 opt；不是官方形回 null。
+    if (opt !== undefined && opt !== null) return null;
+    if (!hkIsPlainObj(body)) return null;
+    if (!('body' in body) && !('headers' in body) && !('header' in body)) return null;
+    var o = {};
+    for (var k in body) {
+      if (Object.prototype.hasOwnProperty.call(body, k)) o[k] = body[k];
+    }
+    var b = o.body;
+    if (hkIsPlainObj(b)) {
+      o.body = hkFormBody(b);
+      o.headers = o.headers || o.header || {};
+      var hasCT = false;
+      for (var hk in o.headers) {
+        if (String(hk).toLowerCase() === 'content-type') hasCT = true;
+      }
+      if (!hasCT) o.headers['Content-Type'] = 'application/x-www-form-urlencoded';
+    }
+    o.method = 'POST';
+    return o;
+  }
   function post(url, body, opt) {
+    var official = hkOfficialPostOpt(body, opt);
+    if (official) return fetch(url, official);
     opt = opt || {};
     opt.method = 'POST';
     opt.body = body;
@@ -2234,9 +2289,10 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     // 尾部 `;{...}` 后缀头与 `@头=` 后缀头在此摘出（见
     // extractPlayHeaderSuffix / extractPlayAtHeaders），
     // 干净地址发给播放器，头随 play 消息带过去。
-    var cleaned = extractPlayHeaderSuffix(url);
+    var playFlags = playFlagsOf(url);
+    var cleaned = extractPlayHeaderSuffix(stripFlags(url));
     var atCleaned = extractPlayAtHeaders(cleaned.url);
-    var playUrl = atCleaned.url;
+    var playUrl = stripFlags(atCleaned.url);
     var payload = { type: 'play', url: playUrl, title: itemTitle(item), detail: fromDetail === true ? true : (isDetail || pageIsDetail) };
     var ctx = episodeContext(item);
     if (ctx) { payload.episodes = ctx.episodes; payload.index = ctx.index; payload.series = ctx.series; }
@@ -2315,7 +2371,12 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
         else delete payload.headers;
       }
     }
-    recordHistoryThrottled(itemTitle(item), historyUrl, item ? itemPic(item) : '');
+    if (playFlags.fastPlayMode) payload.fastPlayMode = true;
+    if (playFlags.checkMetadata === false) payload.checkMetadata = false;
+    if (playFlags.threads) payload.threads = playFlags.threads;
+    if (!playFlags.noHistory) {
+      recordHistoryThrottled(itemTitle(item), historyUrl, item ? itemPic(item) : '');
+    }
     native(payload);
   }
   // lazy 解析结果的统一出口：lazyMap、@lazyRule=、嗅探三路共用。
@@ -2485,7 +2546,8 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     nextNavQuiet = hasFlag(raw, 'noLoading');
     pendingNav = {
       theme: pageThemeOf(raw),
-      title: computeNextTitle(item, stripFlags(raw))
+      title: computeNextTitle(item, stripFlags(raw)),
+      noRefresh: hasFlag(raw, 'noRefresh')
     };
     armAutoPage(raw, item, clickIndex);
     armPageCache(raw, item);
@@ -2500,6 +2562,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     if (nav.title !== null && nav.title !== undefined && nav.title !== '') {
       setPageTitle(nav.title);
     }
+    pageNoRefresh = !!nav.noRefresh;
   }
   function clearNavCapture() {
     pendingNav = null;
@@ -4097,7 +4160,20 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     if (isFinite(n) && n >= 0 && n <= 25) return n;
     return 15;
   }
+  // 官方 col_type 别名降级（8.83 全表对差）：本壳无专属渲染的
+  // 官方类型映射到最接近的已有渲染，不落默认卡片墙。
+  var HK_COL_ALIAS = {
+    big_big_blank_block: 'big_blank_block',
+    card_col_3: 'card_pic_3',
+    card_col_4: 'card_pic_3',
+    card_col_4_2: 'card_pic_2_2',
+    card_multi: 'card_pic_2',
+    card_pic_3_center: 'card_pic_3',
+    icon_1_left_pic: 'movie_1_left_pic',
+    video: 'movie_1_vertical_pic'
+  };
   function sectionHtml(col, indexes, items) {
+    if (HK_COL_ALIAS[col]) col = HK_COL_ALIAS[col];
     var html = '';
     var i, it, index;
     if (col === 'movie_2') {
@@ -4217,7 +4293,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
       return html;
     }
     if (/^icon_/.test(col)) {
-      var iconCols = col === 'icon_2' || col === 'icon_2_round' ? 2 : col === 'icon_small_3' ? 3 : 4;
+      var iconCols = /^icon_2/.test(col) ? 2 : /^icon_(small_)?3/.test(col) ? 3 : /^icon_5/.test(col) ? 5 : 4;
       var round = col.indexOf('round') >= 0;
       var small = col.indexOf('small') >= 0;
       html += '<div class="iconrow" style="grid-template-columns:repeat(' + iconCols + ',1fr)">';
@@ -4585,12 +4661,14 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
   // refreshPage：真刷新——详情页重跑详情脚本，列表页重跑首页
   // 脚本（含 prerule）；传 false 时保持滚动位置。并触发 onRefresh 监听。
   var refreshListeners = [];
+  var pageNoRefresh = false; // #noRefresh# 旗标页：refreshPage 不重跑（官方语义）
   function fireRefreshListeners() {
     refreshListeners.forEach(function (code) {
       try { (0, eval)(String(code)); } catch (e) { /* 监听代码出错不拦刷新 */ }
     });
   }
   function refreshPage(toTop) {
+    if (pageNoRefresh || hasFlag(MY_URL, 'noRefresh')) return;
     // C13 手动刷新旁路：下一次武装进入忽略缓存直接走网络
     // （cacheOnly 亦然），tryServePageCache 消费后清零。顶栏刷新钮
     // 走 Dart 整页重载，JS 状态随之重置，旁路对它无意义，不另设。
@@ -4745,25 +4823,114 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
   // 现在：内容先记在页内 map（getPath 立刻能用），再发给原生存在内存里，
   // 由本地服务按 /__files/<名> 提供给播放器（密钥 URI 本来就是绝对地址，不受影响）。
   var savedFiles = {};
+  // 官方文件族语义（8.83 逆向核实）：
+  // - 裸名/含路径名 saveFile 只取 basename 落规则私有目录，mode=1（默认）
+  //   以 per-rule 密钥 i-- 做 AES/ECB/PKCS5 加密、Base64 落盘；其余 mode 明文。
+  // - hiker://files/<rel> 落公开树，永远明文，mode 忽略；writeFile 同公开明文。
+  // - 拒写/拒读清单：.zip/.db/.apk/.mp4/.png/.jpg（大小写敏感）与 /backup/；
+  //   公开写另拒 rules/files/ 私有根与 rules/js/ 下带点/global 开头文件。
+  // - readFile 显式路径含私有根回空串；deleteFile 两处都删；fileExist
+  //   只认裸名私有、hiker://files/ 与 file://。
+  // 本地服务键：pub:<rel> / priv:<规则>:<basename>，Dart 侧分目录落盘，
+  // 旧扁平文件读时回落（迁移共享 cookie 等存量）。
+  var HK_FILE_DENY_EXT = ['.zip', '.db', '.apk', '.mp4', '.png', '.jpg'];
+  function hkFileDenied(path) {
+    var p = String(path || '');
+    if (p.indexOf('/backup/') >= 0) return true;
+    for (var i = 0; i < HK_FILE_DENY_EXT.length; i++) {
+      if (p.endsWith(HK_FILE_DENY_EXT[i])) return true;
+    }
+    return false;
+  }
+  function hkPublicWriteDenied(rel) {
+    var r = String(rel || '');
+    if (r.indexOf('rules/files/') === 0) return true;
+    if (r.indexOf('rules/js/') === 0) {
+      var base = r.split('/').pop();
+      var stem = base.replace(/\.[^.]*$/, '');
+      if (stem.indexOf('.') >= 0 || stem.indexOf('global') === 0) return true;
+    }
+    return false;
+  }
+  function hkPrivKey(base) {
+    return 'priv:' + (currentRuleTitle() || '_') + ':' + base;
+  }
+  function hkAesKeyPad(key) {
+    var k = String(key || '');
+    while (k.length < 32) k += '0';
+    return k;
+  }
+  function hkFileKey(create) {
+    var k = getItem('i--', '');
+    if (!k && create) {
+      k = String(Date.now());
+      setItem('i--', k);
+    }
+    return k;
+  }
   function saveFile(name, content, flag) {
     try {
-      var key = String(name || '').split('/').pop();
-      if (!key) return false;
+      var raw = String(name || '');
+      if (!raw) return false;
+      var mode = flag === undefined || flag === null ? 1 : parseInt(flag, 10);
+      var text = String(content == null ? '' : content);
+      if (hkFileDenied(raw)) return false;
+      if (raw.indexOf('hiker://files/') === 0) {
+        var rel = raw.slice('hiker://files/'.length);
+        if (!rel || hkPublicWriteDenied(rel)) return false;
+        var pubKey = 'pub:' + rel;
+        savedFiles[pubKey] = text;
+        native({ type: 'saveFile', name: pubKey, content: text });
+        return true;
+      }
+      var base = raw.split('/').pop();
+      if (!base) return false;
+      var stored = text;
+      if (mode === 1) {
+        stored = aesEncode(hkAesKeyPad(hkFileKey(true)), text);
+      }
+      var key = hkPrivKey(base);
+      savedFiles[key] = stored;
+      native({ type: 'saveFile', name: key, content: stored });
+      // 兼容镜像：存量规则 saveFile('clean.m3u8') 后 getPath(
+      // 'hiker://files/clean.m3u8') 取播（旧扁平语义下成立、官方
+      // 隔离语义下是密文私有文件）。m3u8 清单明文镜像一份到公开
+      // 树保播放链，其余文件不镜像、隔离照官方。
+      if (base.endsWith('.m3u8')) {
+        savedFiles['pub:' + base] = text;
+        native({ type: 'saveFile', name: 'pub:' + base, content: text });
+      }
+      return true;
+    } catch (e) { return false; }
+  }
+  function writeFile(name, content, flag) {
+    // 官方 writeFile 规则名为 null：永远明文公开写，mode 忽略。
+    try {
+      var raw = String(name || '');
+      if (!raw || hkFileDenied(raw)) return false;
+      var rel = raw.indexOf('hiker://files/') === 0
+        ? raw.slice('hiker://files/'.length)
+        : raw.split('/').pop();
+      if (!rel || hkPublicWriteDenied(rel)) return false;
+      var key = 'pub:' + rel;
       savedFiles[key] = String(content == null ? '' : content);
       native({ type: 'saveFile', name: key, content: savedFiles[key] });
       return true;
     } catch (e) { return false; }
   }
-  function writeFile(name, content) { return saveFile(name, content, 0); }
   function getPath(path) {
     try {
       var p = String(path || '');
-      var key = p.split('/').pop();
-      if (!key) return '';
-      if (p.indexOf('hiker://files/') === 0 || savedFiles[key] !== undefined) {
-        return window.location.origin + '/__files/' + encodeURIComponent(key);
+      if (!p) return '';
+      if (p.indexOf('hiker://files/') === 0) {
+        // 官方回 file://<公开根>/<rel>；本壳回本地服务等价地址，
+        // 播放器与 WebView 都能直接取（file:// 在容器里不可达）。
+        return window.location.origin + '/__files/' +
+          encodeURIComponent('pub:' + p.slice('hiker://files/'.length));
       }
-      return p;
+      if (p.indexOf('file://') === 0) return p;
+      // 官方裸名回 file://裸名（不解析私有目录），照官方。
+      return 'file://' + p;
     } catch (e) { return ''; }
   }
   function getMyVar(key, fallback) {
@@ -4826,38 +4993,86 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     if (rt) url += '?rule=' + encodeURIComponent(rt);
     return url;
   }
+  function hkReadStored(key) {
+    if (savedFiles[key] !== undefined) return savedFiles[key];
+    var content = rawHttp('GET', filesUrl(key), {});
+    return content || '';
+  }
   function readFile(name, flag) {
     try {
-      var key = String(name || '').split('/').pop();
-      if (!key) return '';
-      if (savedFiles[key] !== undefined) return savedFiles[key];
-      var content = rawHttp('GET', filesUrl(key), {});
-      return content || '';
+      var raw = String(name || '');
+      if (!raw || hkFileDenied(raw)) return '';
+      var mode = flag === undefined || flag === null ? 1 : parseInt(flag, 10);
+      if (raw.indexOf('hiker://files/') === 0) {
+        var rel = raw.slice('hiker://files/'.length);
+        if (rel.indexOf('rules/files/') === 0) return '';
+        return hkReadStored('pub:' + rel);
+      }
+      if (raw.indexOf('/') >= 0) {
+        if (raw.indexOf('rules/files/') >= 0) return '';
+        var fi = raw.indexOf('/__files/');
+        if (fi >= 0) {
+          return hkReadStored(decodeURIComponent(
+            raw.slice(fi + '/__files/'.length).split('?')[0]));
+        }
+        return '';
+      }
+      var stored = hkReadStored(hkPrivKey(raw));
+      if (!stored) {
+        stored = hkReadStored(raw);
+        return stored || '';
+      }
+      if (mode !== 1) return stored;
+      var k = hkFileKey(false);
+      if (!k) return stored;
+      try {
+        return aesDecode(hkAesKeyPad(k), stored);
+      } catch (e) {
+        return null;
+      }
     } catch (e) { return ''; }
   }
   function deleteFile(name) {
     try {
-      var key = String(name || '').split('/').pop();
-      if (!key) return false;
-      var had = savedFiles[key] !== undefined;
-      delete savedFiles[key];
-      native({ type: 'deleteFile', name: key });
+      var raw = String(name || '');
+      if (!raw) return false;
+      var base = raw.split('/').pop();
+      var had = false;
+      var keys = [hkPrivKey(base)];
+      if (raw.indexOf('hiker://files/') === 0) {
+        keys.push('pub:' + raw.slice('hiker://files/'.length));
+      } else if (raw.indexOf('/') >= 0) {
+        keys.push('pub:' + base);
+      }
+      keys.forEach(function (key) {
+        if (savedFiles[key] !== undefined) had = true;
+        delete savedFiles[key];
+        native({ type: 'deleteFile', name: key });
+      });
       return had;
     } catch (e) { return false; }
   }
   function fileExist(path) {
     try {
       var p = String(path || '');
-      var key = p.split('/').pop();
-      if (!key) return false;
-      if (savedFiles[key] !== undefined) return true;
+      if (!p) return false;
+      var key = null;
       if (p.indexOf('hiker://files/') === 0) {
-        var xhr = new XMLHttpRequest();
-        xhr.open('GET', filesUrl(key), false);
-        xhr.send(null);
-        return xhr.status === 200;
+        key = 'pub:' + p.slice('hiker://files/'.length);
+      } else if (p.indexOf('file://') === 0) {
+        var fi = p.indexOf('/__files/');
+        if (fi < 0) return false;
+        key = decodeURIComponent(p.slice(fi + '/__files/'.length).split('?')[0]);
+      } else if (p.indexOf('/') < 0) {
+        key = hkPrivKey(p);
+      } else {
+        return false;
       }
-      return false;
+      if (savedFiles[key] !== undefined) return true;
+      var xhr = new XMLHttpRequest();
+      xhr.open('GET', filesUrl(key), false);
+      xhr.send(null);
+      return xhr.status === 200;
     } catch (e) { return false; }
   }
   function base64Encode(text) { try { return btoa(unescape(encodeURIComponent(text))); } catch (e) { return ''; } }
@@ -4899,7 +5114,7 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
   function getRule() { return MY_RULE; }
   function setError(msg) { say(msg); }
   function getColTypes() {
-    return ['movie_3', 'movie_3_marquee', 'movie_2', 'movie_1', 'movie_1_left_pic', 'movie_1_vertical_pic', 'movie_1_vertical_pic_blur', 'text_1', 'text_center_1', 'text_2', 'text_3', 'text_4', 'text_5', 'long_text', 'rich_text', 'pic_3', 'pic_3_square', 'pic_2', 'pic_2_card', 'pic_1', 'pic_1_full', 'pic_1_center', 'icon_4', 'icon_4_card', 'icon_small_4', 'icon_small_3', 'icon_round_4', 'icon_round_small_4', 'icon_2', 'icon_2_round', 'line', 'line_blank', 'avatar', 'text_icon', 'blank_block', 'big_blank_block', 'flex_button', 'scroll_button', 'card_pic_2', 'card_pic_1', 'card_pic_2_2', 'card_pic_2_2_left', 'card_pic_3', 'input', 'icon_1_search', 'x5_webview_single'];
+    return ['movie_3', 'movie_3_marquee', 'movie_2', 'movie_1', 'movie_1_left_pic', 'movie_1_vertical_pic', 'movie_1_vertical_pic_blur', 'text_1', 'text_center_1', 'text_2', 'text_3', 'text_4', 'text_5', 'long_text', 'rich_text', 'pic_3', 'pic_3_square', 'pic_2', 'pic_2_card', 'pic_1', 'pic_1_full', 'pic_1_center', 'icon_4', 'icon_4_card', 'icon_small_4', 'icon_small_3', 'icon_round_4', 'icon_round_small_4', 'icon_2', 'icon_2_round', 'line', 'line_blank', 'avatar', 'text_icon', 'blank_block', 'big_blank_block', 'flex_button', 'scroll_button', 'card_pic_2', 'card_pic_1', 'card_pic_2_2', 'card_pic_2_2_left', 'card_pic_3', 'card_pic_3_center', 'card_col_3', 'card_col_4', 'card_col_4_2', 'card_multi', 'icon_1_left_pic', 'icon_3_fill', 'icon_3_round_fill', 'icon_5', 'icon_5_no_crop', 'big_big_blank_block', 'input', 'icon_1_search', 'x5_webview_single'];
   }
   function back(refresh) {
     if (navStack.length) goBack();
@@ -4992,6 +5207,8 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     return fetch(url, opt);
   }
   function postPC(url, body, opt) {
+    var official = hkOfficialPostOpt(body, opt);
+    if (official) return fetchPC(url, official);
     opt = opt || {};
     opt.method = 'POST';
     opt.body = body;
@@ -5435,6 +5652,95 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     var name = fileName || ('cache_' + Math.abs(hashString(target)) + '.m3u8');
     saveFile(name, content);
     return getPath('hiker://files/' + name) + '##' + target;
+  }
+  // proxyM3u8（官方 M3u8Utils 口径）：非 m3u8 原样回；是 m3u8 则
+  // 取清单、fixPath 补全（嵌套 variant 清单递归取首个）、落缓存
+  // 文件回 file 路径##原址。判定：#isM3u8# 强制是；.flv/.m4a/.mp3/
+  // mine_type=video_mp4/含 mp4 不含 m3u8 为非；响应 content-type
+  // 与正文 #EXTM3U 双校验，不过回原址。
+  function hkIsNotM3u8(url) {
+    var u = String(url || '');
+    if (u.indexOf('#isM3u8#') >= 0) return false;
+    var low = u.toLowerCase();
+    if (/\.(flv|m4a|mp3)(\?|#|$)/.test(low)) return true;
+    if (low.indexOf('mine_type=video_mp4') >= 0) return true;
+    if (low.indexOf('mp4') >= 0 && low.indexOf('m3u8') < 0) return true;
+    return false;
+  }
+  function proxyM3u8(url, options) {
+    var target = stripFlags(String(url || ''));
+    if (!target || hkIsNotM3u8(url)) return target;
+    var opt = (options && typeof options === 'object') ? options : {};
+    var res = rawHttpEx('GET', substituteTemplates(target), opt);
+    var content = res.body || '';
+    var ct = '';
+    for (var hk in (res.headers || {})) {
+      if (String(hk).toLowerCase() === 'content-type') ct = String(res.headers[hk]).toLowerCase();
+    }
+    var looksM3u8 = content.indexOf('#EXTM3U') >= 0;
+    var ctM3u8 = ct.indexOf('mpegurl') >= 0 || ct.indexOf('m3u8') >= 0;
+    if (!looksM3u8 && !ctM3u8) return target;
+    if (!looksM3u8) return target;
+    // 嵌套 variant 清单：递归取首个子清单（官方 fixPath 口径）。
+    if (content.indexOf('#EXT-X-STREAM-INF') >= 0) {
+      var lines = content.split('\n');
+      for (var i = 0; i < lines.length; i++) {
+        var line = lines[i].trim();
+        if (line && line.charAt(0) !== '#' && /\.m3u8(\?|#|$)/i.test(line)) {
+          var nested = proxyM3u8(resolveUrl(line, target) + '#isM3u8#', opt);
+          if (nested && nested !== resolveUrl(line, target)) return nested;
+          break;
+        }
+      }
+    }
+    var fixed = fixM3u8(target, content);
+    var name = 'proxy_' + Math.abs(hashString(target)) + '.m3u8';
+    saveFile(name, fixed);
+    return getPath('hiker://files/' + name) + '##' + target;
+  }
+  // loadJavaClass/findJavaClass（官方：规则内加载 dex 调 Java）：
+  // WebView 里回一个 Proxy，任意方法名调用走同步通道
+  // /__javaclass → Dart → JarBridge DexClassLoader 反射（静态优先、
+  // 无参构造实例次之，参数/返回值按字符串）。失败抛中文错误，
+  // 不静默回空。findJavaClass 官方只回 Class 对象，这里同形。
+  function hkJavaClassProxy(dexPath, className, soPath) {
+    var dex = String(dexPath || '');
+    var cls = String(className || '');
+    function call(method, args) {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', '/__javaclass', false);
+      xhr.setRequestHeader('Content-Type', 'application/json');
+      xhr.send(JSON.stringify({
+        dexPath: dex, className: cls, method: String(method),
+        args: (args || []).map(function (a) { return a == null ? '' : String(a); }),
+        soPath: String(soPath || '')
+      }));
+      var out = {};
+      try { out = JSON.parse(xhr.responseText || '{}'); } catch (e) {}
+      if (!out.ok) throw new Error(out.error || ('loadJavaClass 调用失败：' + cls + '.' + method));
+      return out.text == null ? '' : String(out.text);
+    }
+    var base = {
+      call: call,
+      getName: function () { return cls; },
+      toString: function () { return 'class ' + cls; }
+    };
+    if (typeof Proxy === 'function') {
+      return new Proxy(base, {
+        get: function (target, prop) {
+          if (prop in target) return target[prop];
+          if (typeof prop !== 'string') return undefined;
+          return function () { return call(prop, Array.prototype.slice.call(arguments)); };
+        }
+      });
+    }
+    return base;
+  }
+  function loadJavaClass(dexPath, className, soPath) {
+    return hkJavaClassProxy(dexPath, className, soPath);
+  }
+  function findJavaClass(dexPath, className, soPath) {
+    return hkJavaClassProxy(dexPath, className, soPath);
   }
   function batchCacheM3u8(urls, options) {
     var list = Array.isArray(urls) ? urls : [];
@@ -8597,6 +8903,143 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     } catch (e) { return ''; }
   }
 
+  // executeWebRule(url, js, options)：隐藏 WebView 加载页面后在
+  // 页面上下文执行 js，回结果字符串。options: headers/timeout/
+  // checkJs/blockRules（同 fetchCodeByWebView）。
+  function executeWebRule(url, js, options) {
+    var opt = options || {};
+    var headers = {};
+    Object.keys(opt.headers || {}).forEach(function (k) { headers[k] = opt.headers[k]; });
+    if (opt.ua) headers['User-Agent'] = String(opt.ua);
+    if (opt.referer) headers['Referer'] = String(opt.referer);
+    var timeout = parseInt(opt.timeout, 10);
+    if (!(timeout >= 1000 && timeout <= 30000)) timeout = 30000;
+    var payload = {
+      url: String(url || ''),
+      headers: headers,
+      timeout: timeout,
+      checkTime: parseInt(opt.checkTime, 10) > 0 ? parseInt(opt.checkTime, 10) : 250,
+      checkJs: typeof opt.checkJs === 'function' ? fnSource(opt.checkJs) : (opt.checkJs || ''),
+      blockRules: opt.blockRules || [],
+      execJs: typeof js === 'function' ? fnSource(js) : String(js || '')
+    };
+    try {
+      var xhr = new XMLHttpRequest();
+      xhr.open('POST', window.location.origin + '/__webview', false);
+      xhr.send(JSON.stringify(payload));
+      if (xhr.status !== 200) return '';
+      var parsed = JSON.parse(xhr.responseText || '{}');
+      return parsed && parsed.html ? String(parsed.html) : '';
+    } catch (e) { return ''; }
+  }
+
+  // ---------- 阅读正文抽取（loadReadContentPage/getReadContentData） ----------
+  // 自写等价抽取（不搬官方 Readability 成品）：按段落文本密度给
+  // 容器打分，取最高分容器的段落文本；下一页/下一章按链接文案找。
+  function hkExtractReadContent(html, baseUrl) {
+    var doc = new DOMParser().parseFromString(String(html || ''), 'text/html');
+    var title = '';
+    var h1 = doc.querySelector('h1');
+    if (h1) title = (h1.textContent || '').trim();
+    if (!title && doc.title) title = doc.title.trim();
+    doc.querySelectorAll('script,style,nav,header,footer,aside,form,iframe,noscript')
+      .forEach(function (el) { el.remove(); });
+    var best = null, bestScore = 0;
+    doc.querySelectorAll('article,main,section,div').forEach(function (el) {
+      var ps = el.querySelectorAll('p');
+      var score = 0;
+      ps.forEach(function (p) {
+        var t = (p.textContent || '').trim();
+        if (t.length >= 20) score += t.length;
+      });
+      var linkText = 0;
+      el.querySelectorAll('a').forEach(function (a) {
+        linkText += (a.textContent || '').trim().length;
+      });
+      score -= linkText * 2;
+      if (score > bestScore) { bestScore = score; best = el; }
+    });
+    var paragraphs = [];
+    var scope = best || doc.body;
+    if (scope) {
+      scope.querySelectorAll('p').forEach(function (p) {
+        var t = (p.textContent || '').replace(/\s+/g, ' ').trim();
+        if (t) paragraphs.push(t);
+      });
+      if (!paragraphs.length) {
+        var raw = (scope.textContent || '').replace(/\n{2,}/g, '\n').trim();
+        if (raw) paragraphs = raw.split('\n').map(function (x) { return x.trim(); })
+          .filter(Boolean);
+      }
+    }
+    var nextUrl = '', nextChapterUrl = '';
+    doc.querySelectorAll('a[href]').forEach(function (a) {
+      var t = (a.textContent || '').trim();
+      var href = a.getAttribute('href') || '';
+      if (!href || href.indexOf('javascript:') === 0) return;
+      var abs = href;
+      try { abs = new URL(href, baseUrl).href; } catch (e) {}
+      if (!nextUrl && /^(下一页|下页|next page|next)$/i.test(t)) nextUrl = abs;
+      if (!nextChapterUrl && /^(下一章|下章|next chapter)$/i.test(t)) nextChapterUrl = abs;
+    });
+    return {
+      title: title,
+      content: paragraphs.join('\n'),
+      paragraphs: paragraphs,
+      nextUrl: nextUrl,
+      nextChapterUrl: nextChapterUrl,
+      url: baseUrl || ''
+    };
+  }
+  var hkReadContentCache = {};
+  // 官方回形 {data, next, nextPage, title}：data 段落数组，
+  // next=下一页、nextPage=下一章（命名与直觉相反，照官方）。
+  function getReadContentData(url, options) {
+    var target = String(url || MY_URL || '');
+    if (hkReadContentCache[target]) return hkReadContentCache[target];
+    var html = fetch(target, options || {});
+    var extracted = hkExtractReadContent(html, target);
+    var data = {
+      data: extracted.paragraphs.length ? extracted.paragraphs : [''],
+      next: extracted.nextUrl || undefined,
+      nextPage: extracted.nextChapterUrl || undefined,
+      title: extracted.title || undefined
+    };
+    hkReadContentCache[target] = data;
+    return data;
+  }
+  // 官方无返回值：setResult 出首屏 rich_text 段落，循环跟随
+  // 下一页 addItemAfter 追加（不跟随下一章）。
+  function loadReadContentPage(url, options) {
+    var target = String(url || MY_URL || '');
+    var seen = {};
+    var first = getReadContentData(target, options);
+    function toItems(data, pageUrl) {
+      var items = data.data.map(function (p) {
+        return { title: p, col_type: 'rich_text', url: 'hiker://empty' };
+      });
+      if (items.length) {
+        items[items.length - 1].extra = { id: pageUrl };
+      }
+      return items;
+    }
+    setResult(toItems(first, target));
+    seen[target] = true;
+    var current = first;
+    var currentUrl = target;
+    var guard = 0;
+    while (current.next && !seen[current.next] && guard < 50) {
+      guard++;
+      var nextUrl = current.next;
+      seen[nextUrl] = true;
+      var data = getReadContentData(nextUrl, options);
+      if (!data.data.length || (data.data.length === 1 && !data.data[0])) break;
+      addItemAfter(currentUrl, toItems(data, nextUrl));
+      current = data;
+      currentUrl = nextUrl;
+    }
+  }
+
   // ---------- 本地代理服务（startProxyServer） ----------
   var proxyServers = {};
   var proxyServerSeq = 0;
@@ -9225,9 +9668,10 @@ const String haikuoRuntimeHtml = r'''<!doctype html>
     saveFile: saveFile, writeFile: writeFile, getPath: getPath,
     readFile: readFile, deleteFile: deleteFile, fileExist: fileExist,
     downloadFile: downloadFile, saveImage: saveImage, convertBase64Image: convertBase64Image,
-    fixM3u8: fixM3u8, cacheM3u8: cacheM3u8, batchCacheM3u8: batchCacheM3u8, bcm: batchCacheM3u8,
+    fixM3u8: fixM3u8, cacheM3u8: cacheM3u8, proxyM3u8: proxyM3u8, loadJavaClass: loadJavaClass, findJavaClass: findJavaClass, batchCacheM3u8: batchCacheM3u8, bcm: batchCacheM3u8,
     clearM3u8Ad: clearM3u8Ad, clearM3u8AdLazy: clearM3u8AdLazy,
-    fetchCodeByWebView: fetchCodeByWebView,
+    fetchCodeByWebView: fetchCodeByWebView, executeWebRule: executeWebRule, loadReadContentPage: loadReadContentPage,
+    getReadContentData: getReadContentData,
     startProxyServer: startProxyServer,
     registerTask: registerTask, unRegisterTask: unRegisterTask,
     getIP: getIP, getAppVersion: getAppVersion, getRuleCount: getRuleCount,

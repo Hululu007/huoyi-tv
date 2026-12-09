@@ -10,12 +10,18 @@ import 'package:sqflite/sqflite.dart';
 import 'haikuo_codec.dart';
 import 'haikuo_helpers.dart';
 import 'haikuo_program.dart';
+import 'haikuo_rule_checker.dart';
 
 /// 海阔小程序的本地仓库。
 ///
 /// 导入的小程序统一落在一个 JSON 文件里（而不是每个小程序一个目录），
 /// 因为海阔小程序本身就是一份 JSON，不需要解包执行目录；
 /// 这样卸载、去重、导出都只动一个文件，出问题也好排查。
+
+/// 导入门确认回调：收到需确认的风险列表，返回 true 继续导入。
+typedef HaikuoRiskConfirm =
+    Future<bool> Function(List<HaikuoRuleRisk> risks);
+
 class HaikuoStore {
   HaikuoStore({
     Directory? rootOverride,
@@ -109,7 +115,45 @@ class HaikuoStore {
     List<String> notes = const [],
     Future<HaikuoDuplicateDecision> Function(List<HaikuoDuplicate> duplicates)?
     onDuplicates,
+    HaikuoRiskConfirm? onRiskConfirm,
   }) async {
+    // 导入门（官方 RuleChecker 等价）：FORBIDDEN 真拦截不入库；
+    // WARN/HIGH 经 onRiskConfirm 弹确认，拒绝则整批取消；无回调时
+    // 放行并记 notes（数据层不静默吞，UI 路径应传回调）。
+    final riskNotes = <String>[];
+    final confirmRisks = <HaikuoRuleRisk>[];
+    final screened = <HaikuoProgram>[];
+    for (final program in incoming) {
+      final risk = HaikuoRuleChecker.check(
+        program.name,
+        '${program.rawJson}\n${program.script}',
+      );
+      if (risk == null) {
+        screened.add(program);
+      } else if (risk.isForbidden) {
+        riskNotes.add(risk.message);
+      } else {
+        confirmRisks.add(risk);
+        screened.add(program);
+      }
+    }
+    if (confirmRisks.isNotEmpty) {
+      if (onRiskConfirm != null) {
+        final ok = await onRiskConfirm(confirmRisks);
+        if (!ok) {
+          return HaikuoImportResult(
+            added: const [],
+            updated: const [],
+            cancelled: true,
+            notes: ['已取消导入', ...riskNotes, ...notes],
+          );
+        }
+      } else {
+        riskNotes.addAll(confirmRisks.map((risk) => risk.message));
+      }
+    }
+    incoming = screened;
+    notes = [...riskNotes, ...notes];
     final existing = await list();
     final byId = {for (final program in existing) program.id: program};
     final byName = <String, HaikuoProgram>{};
@@ -207,12 +251,40 @@ class HaikuoStore {
   /// 不弹重复对话框。同一批里同名重复只留第一份。
   /// 返回实际新增与跳过的条目；全部跳过时不写文件。
   Future<({List<HaikuoProgram> added, List<HaikuoProgram> skipped})>
-  addAllSkipExisting(List<HaikuoProgram> incoming, {String origin = ''}) async {
+  addAllSkipExisting(
+    List<HaikuoProgram> incoming, {
+    String origin = '',
+    HaikuoRiskConfirm? onRiskConfirm,
+  }) async {
+    // zip 备份导入同样过导入门：FORBIDDEN 进 skipped 不入库；
+    // WARN/HIGH 有回调则确认（拒绝整批不入），无回调放行。
+    final confirmRisks = <HaikuoRuleRisk>[];
+    final screened = <HaikuoProgram>[];
+    final blocked = <HaikuoProgram>[];
+    for (final program in incoming) {
+      final risk = HaikuoRuleChecker.check(
+        program.name,
+        '${program.rawJson}\n${program.script}',
+      );
+      if (risk != null && risk.isForbidden) {
+        blocked.add(program);
+      } else {
+        if (risk != null) confirmRisks.add(risk);
+        screened.add(program);
+      }
+    }
+    if (confirmRisks.isNotEmpty && onRiskConfirm != null) {
+      final ok = await onRiskConfirm(confirmRisks);
+      if (!ok) {
+        return (added: <HaikuoProgram>[], skipped: [...incoming]);
+      }
+    }
+    incoming = screened;
     final existing = await list();
     final takenIds = {for (final program in existing) program.id};
     final takenNames = {for (final program in existing) program.name};
     final added = <HaikuoProgram>[];
-    final skipped = <HaikuoProgram>[];
+    final skipped = <HaikuoProgram>[...blocked];
     for (final program in incoming) {
       final tagged = program.copyWith(
         origin: origin.isEmpty ? program.origin : origin,
@@ -438,12 +510,14 @@ class HaikuoStore {
     File file, {
     Future<HaikuoDuplicateDecision> Function(List<HaikuoDuplicate> duplicates)?
     onDuplicates,
+    HaikuoRiskConfirm? onRiskConfirm,
   }) async {
     final bytes = await file.readAsBytes();
     return importBytes(
       bytes,
       origin: '文件：${p.basename(file.path)}',
       onDuplicates: onDuplicates,
+      onRiskConfirm: onRiskConfirm,
     );
   }
 
@@ -455,6 +529,7 @@ class HaikuoStore {
     String origin = '文件',
     Future<HaikuoDuplicateDecision> Function(List<HaikuoDuplicate> duplicates)?
     onDuplicates,
+    HaikuoRiskConfirm? onRiskConfirm,
   }) async {
     final outcome = await _programsFromBytes(bytes, origin: origin);
     return addAll(
@@ -462,6 +537,7 @@ class HaikuoStore {
       origin: origin,
       notes: outcome.notes,
       onDuplicates: onDuplicates,
+      onRiskConfirm: onRiskConfirm,
     );
   }
 
@@ -578,6 +654,7 @@ class HaikuoStore {
     String origin = '文本',
     Future<HaikuoDuplicateDecision> Function(List<HaikuoDuplicate> duplicates)?
     onDuplicates,
+    HaikuoRiskConfirm? onRiskConfirm,
   }) async {
     final trimmed = text.trim();
     if (trimmed.isEmpty) {
@@ -591,12 +668,12 @@ class HaikuoStore {
       final resolved = HaikuoCodec.parseCloudApiResponse(
         HaikuoCodec.decodeText(bytes),
       );
-      return importText(resolved, origin: origin, onDuplicates: onDuplicates);
+      return importText(resolved, origin: origin, onDuplicates: onDuplicates, onRiskConfirm: onRiskConfirm);
     }
     // 纯 JSON 直接走解析，不需要联网。
     if (HaikuoCodec.looksLikeJson(trimmed)) {
       final programs = HaikuoCodec.parseText(trimmed, origin: origin);
-      return addAll(programs, origin: origin, onDuplicates: onDuplicates);
+      return addAll(programs, origin: origin, onDuplicates: onDuplicates, onRiskConfirm: onRiskConfirm);
     }
     final candidates = HaikuoCodec.extractCandidates(trimmed);
     final errors = <String>[];
@@ -608,6 +685,7 @@ class HaikuoStore {
             programs,
             origin: origin,
             onDuplicates: onDuplicates,
+            onRiskConfirm: onRiskConfirm,
           );
         }
       } on HaikuoFormatException catch (error) {
@@ -647,6 +725,7 @@ class HaikuoStore {
     String url, {
     Future<HaikuoDuplicateDecision> Function(List<HaikuoDuplicate> duplicates)?
     onDuplicates,
+    HaikuoRiskConfirm? onRiskConfirm,
   }) async {
     final trimmed = url.trim();
     if (trimmed.isEmpty) {
@@ -689,6 +768,7 @@ class HaikuoStore {
       origin: '链接',
       notes: notes,
       onDuplicates: onDuplicates,
+      onRiskConfirm: onRiskConfirm,
     );
   }
 
@@ -847,16 +927,17 @@ class HaikuoStore {
   }
 }
 
-/// E38：saveFile 落盘持久化（扁平 basename 键空间，与内存 `_savedFiles`
-/// 同键、明文存储、flag 忽略——混用读回不断裂）。
+/// saveFile 落盘持久化（官方 8.83 文件族语义，2026-12-09 对差修复）。
 ///
-/// 布局：`<haikuo 根>/saved_files/<basename>`，与 `rule_files/`（备份
-/// 导入的规则私有文件）分目录，不与其它存储键冲突。**不做规则名隔离**：
-/// 语料里同族规则有意共享同一文件（JavDB v3/v5 共用 `cookie.txt`、
-/// Supjav 两条共用 `supjav_cookie.txt`），隔离会拆散共享；扁平落盘
-/// 保持现有共享语义。规则删除时不清理（扁平键空间无归属可查，且
-/// 共享文件误删会伤及其它规则；与 `rule_files/` 现状一致）。
-/// 坏名（空/`.`/`..`）静默跳过，不抛错（saveFile 语义本就宽容）。
+/// 键形态（JS 侧拼好）：`pub:<rel>` 公开树、`priv:<规则>:<basename>`
+/// 规则私有、无前缀为旧扁平键。布局：
+/// `<haikuo 根>/saved_files/public/<rel>`、
+/// `<haikuo 根>/saved_files/private/<规则目录>/<basename>`、
+/// 旧扁平 `<haikuo 根>/saved_files/<basename>` 只读回落（迁移前
+/// 共享文件如 JavDB cookie.txt 仍可读；新写一律进隔离目录，
+/// 同族共享语义自此按官方隔离——这是官方口径，报告已注明）。
+/// 私有文件内容由 JS 侧按官方 AES/ECB + per-rule 密钥 i-- 加密后
+/// 以 Base64 文本进来，本层只管落盘。坏名静默跳过，不抛错。
 abstract final class HaikuoSavedFiles {
   static const _dirName = 'saved_files';
 
@@ -866,37 +947,92 @@ abstract final class HaikuoSavedFiles {
     return base;
   }
 
+  /// 规则名 → 安全目录名（保留中文，去路径分隔与控制字符）。
+  static String _safeRuleDir(String rule) {
+    final cleaned = rule
+        .replaceAll(RegExp(r'[/\\:*?"<>|\x00-\x1f]'), '_')
+        .trim();
+    return cleaned.isEmpty ? '_' : cleaned;
+  }
+
+  /// 相对路径逐段清洗，任一段为 `..` 整条拒绝。
+  static String? _safeRelPath(String rel) {
+    final parts = rel.replaceAll('\\', '/').split('/');
+    final safe = <String>[];
+    for (final part in parts) {
+      if (part.isEmpty || part == '.') continue;
+      if (part == '..') return null;
+      safe.add(part);
+    }
+    if (safe.isEmpty) return null;
+    return p.joinAll(safe);
+  }
+
+  /// 键 → 落盘文件（null=坏键）。无前缀旧键落扁平层。
+  static File? _fileForKey(Directory root, String key) {
+    if (key.startsWith('pub:')) {
+      final rel = _safeRelPath(key.substring(4));
+      if (rel == null) return null;
+      return File(p.join(root.path, _dirName, 'public', rel));
+    }
+    if (key.startsWith('priv:')) {
+      final rest = key.substring(5);
+      final sep = rest.lastIndexOf(':');
+      if (sep < 0) return null;
+      final base = _safeBaseName(rest.substring(sep + 1));
+      if (base == null) return null;
+      return File(p.join(
+        root.path,
+        _dirName,
+        'private',
+        _safeRuleDir(rest.substring(0, sep)),
+        base,
+      ));
+    }
+    final base = _safeBaseName(key);
+    if (base == null) return null;
+    return File(p.join(root.path, _dirName, base));
+  }
+
   static Future<void> writeSavedFile(
     Directory root,
     String fileName,
     List<int> bytes,
   ) async {
-    final base = _safeBaseName(fileName);
-    if (base == null) return;
-    final dir = Directory(p.join(root.path, _dirName));
-    await dir.create(recursive: true);
-    await File(p.join(dir.path, base)).writeAsBytes(bytes, flush: true);
+    final file = _fileForKey(root, fileName);
+    if (file == null) return;
+    await file.parent.create(recursive: true);
+    await file.writeAsBytes(bytes, flush: true);
   }
 
   static Future<Uint8List?> readSavedFile(
     Directory root,
     String fileName,
   ) async {
-    final base = _safeBaseName(fileName);
-    if (base == null) return null;
-    final file = File(p.join(root.path, _dirName, base));
+    final file = _fileForKey(root, fileName);
+    if (file == null) return null;
     try {
-      if (!await file.exists()) return null;
-      return await file.readAsBytes();
+      if (await file.exists()) return await file.readAsBytes();
     } catch (_) {
       return null;
     }
+    // 旧扁平回落：隔离目录没有时读迁移前的共享文件。
+    if (fileName.startsWith('pub:') || fileName.startsWith('priv:')) {
+      final base = _safeBaseName(fileName.split(':').last);
+      if (base == null) return null;
+      final legacy = File(p.join(root.path, _dirName, base));
+      try {
+        if (await legacy.exists()) return await legacy.readAsBytes();
+      } catch (_) {
+        return null;
+      }
+    }
+    return null;
   }
 
   static Future<void> deleteSavedFile(Directory root, String fileName) async {
-    final base = _safeBaseName(fileName);
-    if (base == null) return;
-    final file = File(p.join(root.path, _dirName, base));
+    final file = _fileForKey(root, fileName);
+    if (file == null) return;
     try {
       if (await file.exists()) await file.delete();
     } catch (_) {

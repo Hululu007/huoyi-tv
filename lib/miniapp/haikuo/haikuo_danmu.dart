@@ -4,6 +4,9 @@ import 'dart:math' as math;
 
 import 'package:flutter/material.dart';
 import 'package:http/http.dart' as http;
+import 'package:webview_flutter/webview_flutter.dart';
+
+import 'haikuo_store.dart';
 
 import '../../danmaku_models.dart';
 import '../../danmaku_overlay.dart';
@@ -12,9 +15,10 @@ import '../../danmaku_overlay.dart';
 ///
 /// 不碰主播放器与西瓜共用的 [DanmakuController]（它只认 AppRepository
 /// 分页接口，海阔播放器没有 PlaybackPlan，接上也恒为“不支持”）。
-/// 数据契约只认静态实证的那一种：JSON 数组，元素 `{text, time秒}`
-/// （红果 dm 代理的 danmakuMore 拼法）；`web://` 弹幕无渲染契约，
-/// 这里不取数、不渲染，调用方原样透传、如实标注不支持。
+/// 数据契约：JSON 数组，元素 `{text, time秒}`（红果 dm 代理的
+/// danmakuMore 拼法）。`web://` 弹幕按官方语义（help_rules 实证）：
+/// 播放器上叠一层 WebView 加载 web:// 后的网址（可为
+/// `hiker://files/1.html` 本地文件），由页面自己连 WebSocket 画弹幕。
 /// 排布复用主播放器同一套 [planDanmaku]（分道、8 秒飞行、上限），
 /// 位置由播放进度驱动，暂停/ seek 时弹幕停在正确位置。
 
@@ -119,6 +123,11 @@ class HaikuoDanmuController extends ChangeNotifier {
   bool _loaded = false;
   String _url = '';
   String _headersKey = '';
+  String _webDanmuUrl = '';
+
+  /// `web://` 弹幕目标（去掉 web:// 前缀）；空串表示非网页弹幕。
+  String get webDanmuUrl => _webDanmuUrl;
+  bool get webVisible => _enabled && _webDanmuUrl.isNotEmpty;
   int _token = 0;
   int _lastNotifiedMs = -1;
   bool _lastNotifiedPlaying = false;
@@ -149,6 +158,7 @@ class HaikuoDanmuController extends ChangeNotifier {
   /// 开关旁的状态文案（PlayerControls 的 danmakuStatus 用）。
   String get status {
     if (!_enabled) return '弹幕已关闭';
+    if (_webDanmuUrl.isNotEmpty) return '网页弹幕已载入';
     if (_loading) return '正在加载弹幕';
     if (_failed) return '弹幕加载失败，可重试';
     if (_loaded) {
@@ -164,6 +174,13 @@ class HaikuoDanmuController extends ChangeNotifier {
     HaikuoDanmuFetcher? fetcher,
   }) async {
     final trimmed = url.trim();
+    if (trimmed.startsWith('web://')) {
+      reset();
+      _webDanmuUrl = trimmed.substring('web://'.length);
+      _loaded = true;
+      notifyListeners();
+      return;
+    }
     if (!haikuoDanmuUrlIsFetchable(trimmed)) {
       reset();
       return;
@@ -203,6 +220,7 @@ class HaikuoDanmuController extends ChangeNotifier {
   void reset() {
     _token++;
     _url = '';
+    _webDanmuUrl = '';
     _headersKey = '';
     _items = const [];
     _loading = false;
@@ -385,4 +403,82 @@ class _HaikuoDanmuOverlayState extends State<HaikuoDanmuOverlay> {
       ),
     ),
   );
+}
+
+
+/// `web://` 网页弹幕层：透明 WebView 叠在播放器上（官方语义）。
+/// 目标为 http(s) 直接加载；`hiker://files/<rel>` 读公开树文件
+/// 以 HTML 注入。IgnorePointer 不挡播放器手势。
+class HaikuoWebDanmuOverlay extends StatefulWidget {
+  const HaikuoWebDanmuOverlay({super.key, required this.controller});
+
+  final HaikuoDanmuController controller;
+
+  @override
+  State<HaikuoWebDanmuOverlay> createState() => _HaikuoWebDanmuOverlayState();
+}
+
+class _HaikuoWebDanmuOverlayState extends State<HaikuoWebDanmuOverlay> {
+  WebViewController? _web;
+  String _loadedFor = '';
+  bool? _lastPlaying;
+  int _lastSeekMs = -1;
+
+  /// 官方注入面：window.isPlaying / window.lineCount / window.seek。
+  void _injectState() {
+    final web = _web;
+    if (web == null) return;
+    final controller = widget.controller;
+    final playing = controller.playing;
+    final seekMs = controller.positionMs;
+    if (playing == _lastPlaying && seekMs == _lastSeekMs) return;
+    _lastPlaying = playing;
+    _lastSeekMs = seekMs;
+    unawaited(
+      web.runJavaScript(
+        'window.isPlaying=$playing;window.lineCount=5;window.seek=$seekMs;',
+      ),
+    );
+  }
+
+  Future<void> _ensureLoaded(String target) async {
+    if (_loadedFor == target) return;
+    _loadedFor = target;
+    final controller = WebViewController()
+      ..setJavaScriptMode(JavaScriptMode.unrestricted)
+      ..setBackgroundColor(Colors.transparent);
+    if (target.startsWith('http://') || target.startsWith('https://')) {
+      await controller.loadRequest(Uri.parse(target));
+    } else if (target.startsWith('hiker://files/')) {
+      final rel = target.substring('hiker://files/'.length);
+      try {
+        final root = await HaikuoStore().root;
+        final bytes = await HaikuoSavedFiles.readSavedFile(root, 'pub:$rel');
+        if (bytes != null) {
+          await controller.loadHtmlString(utf8.decode(bytes));
+        }
+      } catch (_) {
+        // 文件读不到就不渲染，不拦播放
+      }
+    }
+    if (mounted && _loadedFor == target) {
+      setState(() => _web = controller);
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return AnimatedBuilder(
+      animation: widget.controller,
+      builder: (context, _) {
+        final controller = widget.controller;
+        if (!controller.webVisible) return const SizedBox.shrink();
+        unawaited(_ensureLoaded(controller.webDanmuUrl));
+        final web = _web;
+        if (web == null) return const SizedBox.shrink();
+        _injectState();
+        return IgnorePointer(child: WebViewWidget(controller: web));
+      },
+    );
+  }
 }

@@ -9,6 +9,7 @@ import 'haikuo_clipboard.dart';
 import 'haikuo_cloud6.dart';
 import 'haikuo_codec.dart';
 import 'haikuo_program.dart';
+import 'haikuo_rule_checker.dart';
 import 'haikuo_runner_page.dart';
 import 'haikuo_store.dart';
 import 'haikuo_zip_import.dart';
@@ -219,6 +220,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
         candidate.text,
         origin: '剪贴板',
         onDuplicates: _askDuplicates,
+        onRiskConfirm: _askRiskConfirm,
       ),
     );
   }
@@ -305,6 +307,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
         candidate.text,
         origin: '剪贴板',
         onDuplicates: _askDuplicates,
+        onRiskConfirm: _askRiskConfirm,
       ),
     );
   }
@@ -326,6 +329,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
             candidate.text,
             origin: '剪贴板',
             onDuplicates: _askDuplicates,
+        onRiskConfirm: _askRiskConfirm,
           );
           if (result.cancelled) {
             failed.add('${candidate.label}：已取消');
@@ -372,6 +376,29 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
 
   /// 同名处理（用户 2026-11-27 令）：一律默认替换旧规则，
   /// 不弹窗、不改名留副本。
+  /// 导入门风险确认（官方 RuleChecker 的 WARN/HIGH 弹确认语义）。
+  Future<bool> _askRiskConfirm(List<HaikuoRuleRisk> risks) async {
+    if (!mounted) return false;
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (context) => AlertDialog(
+        title: const Text('导入风险提示'),
+        content: Text(risks.map((risk) => risk.message).join('\n\n')),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(context, false),
+            child: const Text('取消导入'),
+          ),
+          TextButton(
+            onPressed: () => Navigator.pop(context, true),
+            child: const Text('仍要导入'),
+          ),
+        ],
+      ),
+    );
+    return ok ?? false;
+  }
+
   Future<HaikuoDuplicateDecision> _askDuplicates(
     List<HaikuoDuplicate> duplicates,
   ) async {
@@ -395,7 +422,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
     final path = picked.path;
     if (path != null) {
       await _run(
-        () => _store.importFile(File(path), onDuplicates: _askDuplicates),
+        () => _store.importFile(File(path), onDuplicates: _askDuplicates, onRiskConfirm: _askRiskConfirm),
       );
       return;
     }
@@ -410,6 +437,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
           bytes,
           origin: '文件：${picked.name}',
           onDuplicates: _askDuplicates,
+        onRiskConfirm: _askRiskConfirm,
         ),
       );
     } catch (error) {
@@ -467,7 +495,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
     );
     if (text == null || text.isEmpty) return;
     await _run(
-      () => _store.importText(text, origin: '口令', onDuplicates: _askDuplicates),
+      () => _store.importText(text, origin: '口令', onDuplicates: _askDuplicates, onRiskConfirm: _askRiskConfirm),
     );
   }
 
@@ -500,7 +528,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
       ),
     );
     if (url == null || url.isEmpty) return;
-    await _run(() => _store.importUrl(url, onDuplicates: _askDuplicates));
+    await _run(() => _store.importUrl(url, onDuplicates: _askDuplicates, onRiskConfirm: _askRiskConfirm));
   }
 
   /// zip 备份导入：选一个海阔备份 zip（数据库 + 规则 JSON + 嵌套
@@ -630,6 +658,7 @@ class _HaikuoHomePageState extends State<HaikuoHomePage>
         programs,
         origin: '内置示例',
         onDuplicates: _askDuplicates,
+        onRiskConfirm: _askRiskConfirm,
       );
     });
   }

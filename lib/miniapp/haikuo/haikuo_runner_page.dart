@@ -2814,7 +2814,18 @@ class _HaikuoRunnerPageState extends State<HaikuoRunnerPage>
   Future<Uint8List?> _persistedFileBytes(String name) async {
     try {
       final root = await _store.root;
-      final bytes = await HaikuoSavedFiles.readSavedFile(root, name);
+      var bytes = await HaikuoSavedFiles.readSavedFile(root, name);
+      if (bytes == null &&
+          !name.startsWith('pub:') &&
+          !name.startsWith('priv:')) {
+        // 裸名回落：公开树 → 当前规则私有（分享/md5file 等旧调用方）。
+        final base = name.split('/').last;
+        bytes = await HaikuoSavedFiles.readSavedFile(root, 'pub:$base') ??
+            await HaikuoSavedFiles.readSavedFile(
+              root,
+              'priv:${widget.program.name}:$base',
+            );
+      }
       if (bytes != null) _savedFiles[name] = bytes;
       return bytes;
     } catch (_) {
@@ -2851,6 +2862,36 @@ class _HaikuoRunnerPageState extends State<HaikuoRunnerPage>
             ? jsonEncode({'ok': false})
             : jsonEncode({'vars': <String, String>{}}),
       );
+    }
+    await response.close();
+  }
+
+  /// /__javaclass：海阔 loadJavaClass 同步通道。POST JSON
+  /// {dexPath,className,method,args,soPath}，经 JarBridge 的
+  /// DexClassLoader 反射调用，回 {ok,text} 或 {ok:false,error}。
+  Future<void> _handleJavaClass(HttpRequest request) async {
+    final response = request.response;
+    response.headers.contentType = ContentType.json;
+    try {
+      final bytes = await request.fold<BytesBuilder>(
+        BytesBuilder(copy: false),
+        (builder, chunk) => builder..add(chunk),
+      );
+      final payload = jsonDecode(utf8.decode(bytes.takeBytes()));
+      if (payload is! Map) throw const FormatException('参数不是对象');
+      final result = await const MethodChannel('moyi/jarbridge')
+          .invokeMapMethod<String, dynamic>('haikuoJavaCall', {
+            'dexPath': '${payload['dexPath'] ?? ''}',
+            'className': '${payload['className'] ?? ''}',
+            'method': '${payload['method'] ?? ''}',
+            'args': [
+              for (final a in (payload['args'] as List? ?? const [])) '$a',
+            ],
+            'soPath': '${payload['soPath'] ?? ''}',
+          });
+      response.write(jsonEncode({'ok': true, 'text': '${result?['text'] ?? ''}'}));
+    } catch (e) {
+      response.write(jsonEncode({'ok': false, 'error': '$e'}));
     }
     await response.close();
   }
@@ -3248,6 +3289,35 @@ class _HaikuoRunnerPageState extends State<HaikuoRunnerPage>
         }
       }
       if (!passed) return '';
+      // executeWebRule：官方轮询语义——js 周期 eval，返回值非
+      // null/undefined（含空串）即结束回传，抛异常继续轮询，
+      // 上限 120 次、间隔 checkTime（默认 250ms），超时回空串。
+      final execJs = '${payload['execJs'] ?? ''}';
+      if (execJs.isNotEmpty) {
+        final checkTimeMs =
+            (payload['checkTime'] as num?)?.toInt().clamp(50, 5000) ?? 250;
+        final pad = haikuoBridgePadScript(await _pageCookiesFor(url));
+        const nullSentinel = '__hk_ewr_null__';
+        final script =
+            '(function(){try{$pad}catch(e){}'
+            'try{var __r=(0,eval)(${jsonEncode(execJs)});'
+            'if(__r===null||__r===undefined)return ${jsonEncode(nullSentinel)};'
+            'return typeof __r==="string"?__r:JSON.stringify(__r);'
+            '}catch(e){return ${jsonEncode(nullSentinel)};}})()';
+        for (var attempt = 0; attempt < 120; attempt++) {
+          if (DateTime.now().isAfter(deadline)) break;
+          try {
+            final raw = await controller.runJavaScriptReturningResult(script);
+            await _drainBridgeWriteFiles(controller);
+            final text = _sniffResultText(raw);
+            if (text != nullSentinel) return text;
+          } catch (_) {
+            // 页面还没好，继续轮询
+          }
+          await Future<void>.delayed(Duration(milliseconds: checkTimeMs));
+        }
+        return '';
+      }
       final raw = await controller.runJavaScriptReturningResult(
         'document.documentElement.outerHTML',
       );
@@ -3531,6 +3601,10 @@ class _HaikuoRunnerPageState extends State<HaikuoRunnerPage>
       }
       if (request.uri.path.startsWith('/__proxyserver/')) {
         await _handleProxyServer(request);
+        return;
+      }
+      if (request.uri.path == '/__javaclass') {
+        await _handleJavaClass(request);
         return;
       }
       if (request.uri.path == '/__webview') {
@@ -5026,6 +5100,9 @@ class _HaikuoPlayerViewState extends State<HaikuoPlayerView> {
           HaikuoDanmuOverlay(
             controller: _danmuController,
             aspectRatio: _aspectRatio,
+          ),
+          Positioned.fill(
+            child: HaikuoWebDanmuOverlay(controller: _danmuController),
           ),
         if (_error != null)
           Container(
